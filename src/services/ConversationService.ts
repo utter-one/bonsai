@@ -385,6 +385,7 @@ export class ConversationService extends BaseService {
       await db.update(conversations)
         .set({
           status: 'finished',
+          ...(reason ? { statusDetails: reason } : {}),
           endingStageId: existingConversation.stageId,
           updatedAt: finishedAt,
         })

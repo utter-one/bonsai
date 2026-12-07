@@ -7,6 +7,7 @@ import { MockLlmProvider } from './mockLlmProvider';
 import { EventCollectorClientConnection } from './eventCollectorClientConnection';
 import { authed, resetDatabase } from '../../utils';
 import { MINIMAL_PROJECT, MINIMAL_AGENT } from '../../fixtures';
+import { ConversationService } from '../../../src/services/ConversationService';
 
 describe('ConversationRunner', () => {
   let harness: ConversationTestHarness;
@@ -586,6 +587,22 @@ describe('ConversationRunner', () => {
 
       expect(response).to.equal('Got your message!');
       expect(harness.events.aiResponses).to.have.length(2);
+    });
+  });
+
+  describe('conversation status updates', () => {
+    it('persists the finish reason in statusDetails', async () => {
+      await harness.setup({
+        name: 'Finish reason',
+        prompt: 'You are a helpful assistant.',
+        llmSettings: { provider: 'openai', model: 'gpt-4', temperature: 0.7 },
+      });
+
+      await container.resolve(ConversationService).finishConversation(harness.projectId, harness.conversationId, 'Handed off to email');
+
+      const conversation = await harness.getConversation();
+      expect(conversation?.status).to.equal('finished');
+      expect(conversation?.statusDetails).to.equal('Handed off to email');
     });
   });
 });
