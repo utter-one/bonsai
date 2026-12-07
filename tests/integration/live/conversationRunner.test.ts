@@ -546,6 +546,7 @@ describe('ConversationRunner', () => {
       await harness.runner!.executePendingTerminalAction();
 
       harness.assertEvent('conversation_aborted');
+      expect((await harness.getConversation())?.status).to.equal('aborted');
     });
   });
 

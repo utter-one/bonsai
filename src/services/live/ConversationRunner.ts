@@ -3199,7 +3199,7 @@ export class ConversationRunner {
         sourceActionName: action.name,
       };
       await this.saveAndSendEvent('conversation_aborted', eventData);
-      await this.changeState('finished');
+      await this.changeState('aborted');
     }
   }
 
