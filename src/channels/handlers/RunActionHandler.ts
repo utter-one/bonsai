@@ -41,19 +41,23 @@ export class RunActionHandler implements ClientMessageHandler<CALRunActionReques
 
       await context.session.runner.saveCommandEvent('run_action', { actionName: message.actionName, parameters: message.parameters });
       const result = await context.session.runner.runAction(message.actionName, message.parameters);
+      if (result && typeof result === 'object' && 'ignored' in result && result.ignored === true) {
+        const ignoredResponse: CALRunActionResponse = { type: 'run_action', conversationId: message.conversationId, correlationId: message.correlationId, success: false, error: 'Conversation is in terminal state' };
+        context.send(ignoredResponse);
+        return;
+      }
 
-      // Send the run_action response BEFORE executing any deferred terminal action (e.g. abort/end)
-      // so the client receives the acknowledgement before the conversation closure event.
+      // Resolve any deferred terminal transition before acknowledging, so a refused transition
+      // cannot be reported as success.
+      const terminalOutcome = await context.session.runner.executePendingTerminalAction();
+      if (terminalOutcome && !terminalOutcome.transitioned) {
+        const ignoredResponse: CALRunActionResponse = { type: 'run_action', conversationId: message.conversationId, correlationId: message.correlationId, success: false, error: 'Conversation is in terminal state' };
+        context.send(ignoredResponse);
+        return;
+      }
+
       const response: CALRunActionResponse = { type: 'run_action', conversationId: message.conversationId, correlationId: message.correlationId, success: true, result };
       context.send(response);
-
-      // Best-effort: success response already sent, so we can't undo it.
-      // If this fails, log and continue — the conversation may be left in an inconsistent state.
-      try {
-        await context.session.runner.executePendingTerminalAction();
-      } catch (terminalError) {
-        logger.error({ error: terminalError instanceof Error ? terminalError.message : String(terminalError), sessionId: context.session.id, conversationId: message.conversationId }, 'Failed to execute pending terminal action after run_action');
-      }
 
       logger.info({ sessionId: context.session?.id, conversationId: message.conversationId, actionName: message.actionName }, 'Run action completed successfully');
     } catch (error) {

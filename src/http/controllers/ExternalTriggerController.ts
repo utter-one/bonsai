@@ -113,10 +113,10 @@ export class ExternalTriggerController {
       throw new NotFoundError(`Action ${actionName} not found or not enabled for external triggering`);
     }
 
-    // Ignore triggers for terminal conversations — log and return success with ignored flag
+    // Ignore triggers for terminal conversations — log and return an honest ignored result
     if (runner.isConversationTerminal()) {
-      logger.warn({ conversationId, sessionId: session.id, actionName, status: runner['conversation'].status }, 'External trigger ignored: conversation is in terminal state');
-      res.json({ success: true, ignored: true, conversationId, sessionId: session.id, actionName });
+      logger.warn({ conversationId, sessionId: session.id, actionName, status: runner.getRuntimeData()?.conversation?.status }, 'External trigger ignored: conversation is in terminal state');
+      res.json({ success: false, ignored: true, conversationId, sessionId: session.id, actionName });
       return;
     }
 
@@ -124,17 +124,18 @@ export class ExternalTriggerController {
       const runResult = await runner.runAction(actionName, parameters);
 
       // Mutex-level check: conversation became terminal while waiting in queue
-      if (runResult?.status === 'ignored') {
+      if (runResult?.ignored === true) {
         logger.warn({ conversationId, sessionId: session.id, actionName }, 'External trigger ignored: conversation became terminal while queued');
-        res.json({ success: true, ignored: true, conversationId, sessionId: session.id, actionName });
+        res.json({ success: false, ignored: true, conversationId, sessionId: session.id, actionName });
         return;
       }
 
-      // Execute any pending terminal action (end/abort) after the response is sent
-      try {
-        await runner.executePendingTerminalAction();
-      } catch (terminalError) {
-        logger.error({ error: terminalError instanceof Error ? terminalError.message : String(terminalError), sessionId: session.id, conversationId }, 'Failed to execute pending terminal action after external trigger');
+      // Resolve any deferred terminal transition before acknowledging success.
+      const terminalOutcome = await runner.executePendingTerminalAction();
+      if (terminalOutcome && !terminalOutcome.transitioned) {
+        logger.warn({ conversationId, sessionId: session.id, actionName }, 'External trigger terminal action ignored: conversation became terminal while queued');
+        res.json({ success: false, ignored: true, conversationId, sessionId: session.id, actionName });
+        return;
       }
 
       const outcome = runner.getLastActionOutcome();

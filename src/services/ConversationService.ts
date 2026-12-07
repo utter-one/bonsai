@@ -16,6 +16,8 @@ import type { RequestContext } from './RequestContext';
 import { PERMISSIONS } from '../permissions';
 import { generateId, ID_PREFIXES } from '../utils/idGenerator';
 import { ConversationState, MessageEventData, MessageVisibility } from '../types/conversationEvents';
+import type { ConversationTransitionResult } from '../types/conversationStatus';
+import { TERMINAL_CONVERSATION_STATUSES } from '../types/conversationStatus';
 import { ConversationEventData, ConversationEventType } from '../types/conversationEvents';
 import { meta } from 'zod/v4/core';
 
@@ -89,6 +91,56 @@ export class ConversationService extends BaseService {
   }
 
   /**
+   * Atomically attempts a conversation status transition. Terminal rows are immutable:
+   * the conditional UPDATE is the only place that decides whether a write wins.
+   */
+  async transitionConversationStatus(
+    projectId: string,
+    id: string,
+    status: ConversationState,
+    options: {
+      statusDetails?: string | null;
+      endingStageId?: string;
+      stageVars?: Record<string, Record<string, any>>;
+    } = {}
+  ): Promise<ConversationTransitionResult> {
+    const updateData: Partial<{
+      status: ConversationState;
+      statusDetails: string | null;
+      endingStageId: string;
+      stageVars: Record<string, Record<string, any>>;
+      updatedAt: Date;
+    }> = { status, updatedAt: new Date() };
+
+    if (options.statusDetails !== undefined) updateData.statusDetails = options.statusDetails;
+    if (options.endingStageId !== undefined) updateData.endingStageId = options.endingStageId;
+    if (options.stageVars !== undefined) updateData.stageVars = options.stageVars;
+
+    const conditions = [
+      eq(conversations.projectId, projectId),
+      eq(conversations.id, id),
+      notInArray(conversations.status, [...TERMINAL_CONVERSATION_STATUSES]),
+    ];
+
+    const updated = await db.update(conversations)
+      .set(updateData)
+      .where(and(...conditions))
+      .returning({ status: conversations.status });
+
+    if (updated.length > 0) {
+      return { transitioned: true, previousStatus: updated[0].status, status };
+    }
+
+    const existing = await db.query.conversations.findFirst({
+      where: and(eq(conversations.projectId, projectId), eq(conversations.id, id)),
+    });
+    if (!existing) {
+      return { transitioned: false, reason: 'not_found' };
+    }
+    return { transitioned: false, reason: 'already_terminal', previousStatus: existing.status };
+  }
+
+  /**
    * Saves the current state of a conversation (internal use only)
    */
   async saveConversationState(projectId: string, conversationId: string,
@@ -96,40 +148,19 @@ export class ConversationService extends BaseService {
     statusDetails?: string | null,
     stageVars?: Record<string, Record<string, any>>,
     endingStageId?: string
-  ) {
+  ): Promise<ConversationTransitionResult> {
     logger.debug({ conversationId }, 'Saving conversation state');
 
     await this.requireProjectNotArchived(projectId);
 
     try {
-      const updateData: Partial<{
-        status: ConversationState;
-        statusDetails: string | null;
-        stageVars: Record<string, Record<string, any>>;
-        endingStageId: string;
-        updatedAt: Date;
-      }> = {
-        status,
-        updatedAt: new Date(),
-      };
-
-      if (statusDetails !== undefined) {
-        updateData.statusDetails = statusDetails;
+      const result = await this.transitionConversationStatus(projectId, conversationId, status, { statusDetails, stageVars, endingStageId });
+      if (!result.transitioned) {
+        logger.info({ conversationId, reason: 'reason' in result ? result.reason : undefined }, 'Conversation state save ignored');
+      } else {
+        logger.debug({ conversationId }, 'Conversation state saved successfully');
       }
-
-      if (stageVars !== undefined) {
-        updateData.stageVars = stageVars;
-      }
-
-      if (endingStageId !== undefined) {
-        updateData.endingStageId = endingStageId;
-      }
-
-      await db.update(conversations)
-        .set(updateData)
-        .where(and(eq(conversations.projectId, projectId), eq(conversations.id, conversationId)));
-
-      logger.debug({ conversationId }, 'Conversation state saved successfully');
+      return result;
     } catch (error) {
       logger.error({ error, conversationId }, 'Failed to save conversation state');
       throw error;
@@ -364,34 +395,28 @@ export class ConversationService extends BaseService {
    * @param id - The unique identifier of the conversation
    * @param reason - Optional reason for finishing the conversation
    */
-  async finishConversation(projectId: string, id: string, reason: string = ''): Promise<void> {
+  async finishConversation(projectId: string, id: string, reason: string = ''): Promise<boolean> {
     logger.info({ conversationId: id }, 'Ending conversation');
 
     await this.requireProjectNotArchived(projectId);
 
     try {
       const existingConversation = await db.query.conversations.findFirst({ where: and(eq(conversations.projectId, projectId), eq(conversations.id, id)) });
-
       if (!existingConversation) {
         throw new NotFoundError(`Conversation with id ${id} not found`);
       }
 
-      if (existingConversation.status === 'finished' || existingConversation.status === 'failed' || existingConversation.status === 'aborted') {
+      const result = await this.transitionConversationStatus(projectId, id, 'finished', {
+        statusDetails: reason || undefined,
+        endingStageId: existingConversation.stageId,
+      });
+      if (!result.transitioned) {
         logger.info({ conversationId: id }, 'Conversation is already ended, skipping');
-        return;
+        return false;
       }
 
-      const finishedAt = new Date();
-      await db.update(conversations)
-        .set({
-          status: 'finished',
-          ...(reason ? { statusDetails: reason } : {}),
-          endingStageId: existingConversation.stageId,
-          updatedAt: finishedAt,
-        })
-        .where(and(eq(conversations.projectId, projectId), eq(conversations.id, id)));
-
       logger.info({ conversationId: id }, 'Conversation ended successfully');
+      return true;
     } catch (error) {
       logger.error({ error, conversationId: id }, 'Failed to end conversation');
       throw error;
@@ -403,29 +428,28 @@ export class ConversationService extends BaseService {
    * @param id - The unique identifier of the conversation
    * @param reason - Human-readable description of why the conversation failed
    */
-  async failConversation(projectId: string, id: string, reason: string): Promise<void> {
+  async failConversation(projectId: string, id: string, reason: string): Promise<boolean> {
     logger.info({ conversationId: id, reason }, `Marking conversation as failed: ${reason}`);
 
     await this.requireProjectNotArchived(projectId);
 
     try {
       const existingConversation = await db.query.conversations.findFirst({ where: and(eq(conversations.projectId, projectId), eq(conversations.id, id)) });
-
       if (!existingConversation) {
         throw new NotFoundError(`Conversation with id ${id} not found`);
       }
 
-      const failedAt = new Date();
-      await db.update(conversations)
-        .set({
-          status: 'failed',
-          statusDetails: reason,
-          endingStageId: existingConversation.stageId,
-          updatedAt: failedAt,
-        })
-        .where(and(eq(conversations.projectId, projectId), eq(conversations.id, id)));
+      const result = await this.transitionConversationStatus(projectId, id, 'failed', {
+        statusDetails: reason,
+        endingStageId: existingConversation.stageId,
+      });
+      if (!result.transitioned) {
+        logger.info({ conversationId: id }, 'Conversation is already terminal, skipping failure');
+        return false;
+      }
 
       logger.info({ conversationId: id }, 'Conversation marked as failed successfully');
+      return true;
     } catch (error) {
       logger.error({ error, conversationId: id, reason }, 'Failed to mark conversation as failed');
       throw error;
@@ -444,36 +468,18 @@ export class ConversationService extends BaseService {
 
     try {
       const existingConversation = await db.query.conversations.findFirst({ where: and(eq(conversations.projectId, projectId), eq(conversations.id, id)) });
-
       if (!existingConversation) {
         throw new NotFoundError(`Conversation with id ${id} not found`);
       }
 
-      if (existingConversation.status === 'finished' || existingConversation.status === 'failed' || existingConversation.status === 'aborted') {
-        logger.info({ conversationId: id }, 'Conversation is already ended, skipping abort');
-        return false;
-      }
-
-      const abortedAt = new Date();
-      // Conditional transition: only the caller that actually flips a non-terminal row owns the abort,
-      // so overlapping sweeps (concurrent replicas or ticks) cannot both report a transition and emit
-      // two conversation_aborted events for the same conversation.
-      const transitioned = await db.update(conversations)
-        .set({
-          status: 'aborted',
-          statusDetails: reason,
-          endingStageId: existingConversation.stageId,
-          updatedAt: abortedAt,
-        })
-        .where(and(
-          eq(conversations.projectId, projectId),
-          eq(conversations.id, id),
-          notInArray(conversations.status, ['finished', 'failed', 'aborted']),
-        ))
-        .returning({ id: conversations.id });
-
-      if (transitioned.length === 0) {
-        logger.info({ conversationId: id }, 'Conversation was terminalised concurrently, skipping abort');
+      // The conditional transition in the primitive ensures only the caller that flips a non-terminal
+      // row owns the abort, so overlapping sweeps cannot both report a transition.
+      const result = await this.transitionConversationStatus(projectId, id, 'aborted', {
+        statusDetails: reason,
+        endingStageId: existingConversation.stageId,
+      });
+      if (!result.transitioned) {
+        logger.info({ conversationId: id }, 'Conversation is already terminal, skipping abort');
         return false;
       }
 

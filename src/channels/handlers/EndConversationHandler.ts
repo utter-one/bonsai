@@ -47,13 +47,21 @@ export class EndConversationHandler implements ClientMessageHandler<CALEndConver
       const conversation = runtimeData?.conversation;
       const projectId = conversation?.projectId || '';
 
-      // Execute __conversation_end lifecycle global action before saving the event
+      // Claim the terminal transition before any lifecycle action, event, ack or detach.
+      const finished = await this.conversationService.finishConversation(projectId, message.conversationId);
+      if (!finished) {
+        throw new InvalidOperationError('Conversation is already terminal');
+      }
+
+      // The runner is still attached, so the lifecycle action can stream its events to the client.
       await runner.executeEndLifecycleAction();
 
       // Save event and send WebSocket message BEFORE detaching conversation
       const eventData = { reason: 'client_requested', stageId, metadata: { currentVariables: conversation?.stageVars?.[stageId] || {} } };
       await this.conversationService.saveConversationEvent(projectId, message.conversationId, 'conversation_end', eventData, stageId);
       await session.clientConnection?.sendMessage({ type: 'conversation_event', conversationId: message.conversationId, eventType: 'conversation_end', eventData });
+
+      await runner.finalizeTerminalState('finished', false);
 
       const response: CALEndConversationResponse = {
         type: 'end_conversation',
@@ -62,9 +70,7 @@ export class EndConversationHandler implements ClientMessageHandler<CALEndConver
         correlationId: message.correlationId };
       context.send(response);
 
-      // Now detach, finish, and disconnect
       await this.sessionManager.detachConversationFromSession(session.id);
-      await this.conversationService.finishConversation(projectId, message.conversationId);
       try {
         await session.clientConnection?.close();
       } catch { /* best effort */ }

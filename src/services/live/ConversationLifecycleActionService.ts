@@ -10,6 +10,7 @@ import { ActionsExecutor } from './ActionsExecutor';
 import type { ActionsExecutionOutcome, EffectEventCallback } from './ActionsExecutor';
 import { ConversationContext, ConversationContextBuilder } from './ConversationContextBuilder';
 import { logger } from '../../utils/logger';
+import { isTerminalConversationStatus } from '../../types/conversationStatus';
 
 /**
  * Options for running a conversation-level lifecycle global action without a conversation runner.
@@ -27,6 +28,8 @@ export type ConversationLifecycleActionOptions = {
   emitEvent?: EffectEventCallback;
   /** Caller-specific outcome handling. Defaults to persisting variable and user-profile changes only. */
   applyOutcome?: (context: ConversationContext, outcome: ActionsExecutionOutcome) => Promise<void>;
+  /** Internal: allows the lifecycle action for a terminal row whose transition this caller just won. */
+  postTransitionSnapshot?: boolean;
 };
 
 /**
@@ -55,6 +58,14 @@ export class ConversationLifecycleActionService {
    */
   async executeAbortAction(options: ConversationLifecycleActionOptions): Promise<boolean> {
     return this.executeLifecycleAction(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_ABORT, 'conversation_abort', options);
+  }
+
+  /**
+   * Executes the project's `__conversation_end` global action.
+   * @returns true when the action existed and was executed
+   */
+  async executeEndAction(options: ConversationLifecycleActionOptions): Promise<boolean> {
+    return this.executeLifecycleAction(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_END, 'conversation_end', options);
   }
 
   /**
@@ -116,22 +127,30 @@ export class ConversationLifecycleActionService {
     }
   }
 
-  /** Returns the active conversation to run the action for, or null when it is missing or already terminal. */
+  /**
+   * Returns the conversation to run the action for, or null when it is missing or already terminal.
+   * The DB status is authoritative even when the runner supplies an in-memory snapshot, so a stale
+   * runner cannot execute a lifecycle action after a background sweep has terminalised the conversation.
+   * The narrow `postTransitionSnapshot` exemption is used only by callers that just won the atomic
+   * transition and need the pre-transition snapshot to stream their events.
+   */
   private async resolveConversation(options: ConversationLifecycleActionOptions): Promise<Conversation | null> {
-    if (options.conversation) return options.conversation;
-
-    const conversation = await db.query.conversations.findFirst({
+    const persisted = await db.query.conversations.findFirst({
       where: and(eq(conversations.projectId, options.projectId), eq(conversations.id, options.conversationId)),
     });
-    if (!conversation) {
+    if (!persisted) {
       logger.warn({ conversationId: options.conversationId, projectId: options.projectId }, 'Cannot run lifecycle action: conversation not found');
       return null;
     }
-    if (conversation.status === 'finished' || conversation.status === 'failed' || conversation.status === 'aborted') {
-      logger.debug({ conversationId: options.conversationId, status: conversation.status }, 'Conversation already terminal, skipping lifecycle action');
+    if (!options.postTransitionSnapshot && isTerminalConversationStatus(persisted.status)) {
+      logger.debug({ conversationId: options.conversationId, status: persisted.status }, 'Conversation already terminal, skipping lifecycle action');
       return null;
     }
-    return conversation as Conversation;
+    if (options.postTransitionSnapshot && !isTerminalConversationStatus(persisted.status)) {
+      logger.debug({ conversationId: options.conversationId }, 'Post-transition lifecycle action requested without a claimed terminal transition, skipping');
+      return null;
+    }
+    return (options.conversation ?? persisted) as Conversation;
   }
 
   private async loadLifecycleAction(projectId: string, actionId: string): Promise<GlobalAction | null> {

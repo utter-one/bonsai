@@ -136,6 +136,8 @@ All messages follow this structure:
 }
 ```
 
+The response has `success: true` only when the terminal transition was actually claimed. If the conversation is already terminal, the server replies with `success: false` and an `error`; no lifecycle action, terminal event, disconnect or session detach is performed.
+
 ## User Input
 
 ### Text Input
@@ -457,6 +459,8 @@ Clients can send commands to control the conversation:
   "parameters": { "orderId": "ORD-123" }
 }
 ```
+
+If the conversation is already terminal, the action is not executed and the response is `success: false` with an `error`.
 
 ### Call Tool
 

@@ -32,6 +32,8 @@ The terminal conversation statuses are:
 
 All three are final. A conversation in any of these states is immutable **with respect to `status`**. No action, background job, handler or stale in-memory runner may move it back to an active state or replace it with another terminal status.
 
+**Product assumption:** at most one user connection is attached to a conversation. Two simultaneous user connections to the same conversation are an invalid workflow and are out of scope — this change does not add code to arbitrate between them. The atomic guard still protects against independent code paths such as the timeout sweeper, deferred jobs and stale runner instances.
+
 Decisions taken during review:
 
 | Question | Decision |
@@ -41,6 +43,7 @@ Decisions taken during review:
 | Database trigger | **No trigger.** All logic lives in application code; no migration. |
 | Result API | Rich discriminated result from the primitive; boolean from the public finish/fail/abort wrappers; missing row still throws `NotFoundError`. |
 | Lifecycle action ordering | **Claim first, then run the lifecycle action with a narrow internal post-transition exemption, then terminal event/close.** |
+| Concurrent user connections | Invalid workflow, out of scope. No arbitration code. |
 | Branching | New branch from `dev`; no rebase of an old fix branch. |
 
 `failed` and `aborted` are **not** resumable in the current product. If that changes later, it must be a separate, explicitly designed feature with its own tests and documentation.
@@ -74,10 +77,10 @@ Replace every inline terminal array and every `status === ... || status === ...`
 
 ### 2. Add one atomic transition primitive in the conversation service
 
-Add `transitionConversationStatus(projectId, id, nextStatus, options?)`, where `options` may carry `statusDetails`, `endingStageId`, `stageVars` and an optional expected-status filter. It must:
+Add `transitionConversationStatus(projectId, id, nextStatus, options?)`, where `options` may carry `statusDetails`, `endingStageId` and `stageVars`. It must:
 
 - perform a conditional `UPDATE ... SET status = ... WHERE projectId = ? AND id = ? AND status NOT IN (TERMINAL_CONVERSATION_STATUSES) RETURNING status`;
-- be race-safe: two concurrent writers cannot both claim the transition;
+- use a conditional UPDATE so background jobs and stale runners cannot both claim the same transition;
 - return a discriminated result:
 
 ```ts
@@ -133,14 +136,13 @@ The lifecycle diagram already shows the three terminal states correctly. Add an 
 - Unit tests for the canonical predicate.
 - Service/integration tests proving each terminal status cannot be changed by the generic state saver, `finishConversation`, `failConversation`, `abortConversation` or the runner's abort-on-effect path.
 - E2E tests proving `end_conversation`, `run_action`, external trigger, lifecycle actions and the timeout sweeper leave terminal conversations untouched and emit no new terminal/lifecycle events.
-- A concurrency test where two transitions race and exactly one wins.
 - Assertions that no side effects occur on a refused transition: no in-memory status change, no gauge change, no recorder flush, no socket close, no lifecycle action, no success ack.
 
 Existing tests using a `finished` fixture for terminal protection must be extended to cover `failed` and `aborted` too.
 
 ## Acceptance criteria
 
-- A terminal conversation cannot be moved to any other status through any code path, including races and stale runner instances.
+- A terminal conversation cannot be moved to any other status through any code path, including background sweeps and stale runner instances.
 - Terminality is defined in exactly one place in code and documented in the guides.
 - Status-changing actions against terminal conversations are rejected before side effects, with an honest result returned to the caller.
 - Lifecycle actions for a transition this caller just won still stream their events before the connection is closed.
