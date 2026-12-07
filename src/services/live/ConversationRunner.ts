@@ -7,6 +7,7 @@ import type { LifecycleContext } from "../../types/actions";
 import { db } from "../../db";
 import { conversations, users, sampleCopies, conversationArtifacts, providers } from "../../db/schema";
 import { MessageEventData, CommandEventData, CommandType, ConversationStartEventData, ConversationResumeEventData, ConversationEndEventData, ConversationAbortedEventData, ConversationFailedEventData, JumpToStageEventData, ToolCallEventData, ModerationEventData, conversationStateSchema, ConversationState, MessageVisibility, VariablesUpdatedEventData, TurnAbortedEventData } from "../../types/conversationEvents";
+import { isTerminalConversationStatus, type ConversationTransitionResult } from "../../types/conversationStatus";
 import { ConversationService } from "../ConversationService";
 import { ConversationStorageService } from "../ConversationStorageService";
 import { ConversationRecorder } from "./ConversationRecorder";
@@ -255,8 +256,7 @@ export class ConversationRunner {
 
   /** Returns true when the conversation is in a terminal state (finished, aborted, or failed). */
   isConversationTerminal(): boolean {
-    const status = this.conversation.status;
-    return status === 'finished' || status === 'aborted' || status === 'failed';
+    return isTerminalConversationStatus(this.conversation.status);
   }
 
   /** True when server-side VAD is active for this session. VAD owns the turn lifecycle when active. */
@@ -333,7 +333,7 @@ export class ConversationRunner {
     }
 
     // Check if conversation is active
-    if (this.conversation.status === 'finished' || this.conversation.status === 'failed' || this.conversation.status === 'aborted') {
+    if (this.isConversationTerminal()) {
       throw new InvalidOperationError(`Conversation with ID ${conversationId} is not active`);
     }
 
@@ -1147,11 +1147,17 @@ export class ConversationRunner {
 
   private async doResumeConversation() {
     // Validate conversation can be resumed (should already be checked in prepareConversation, but double-check)
-    if (this.conversation.status === 'finished' || this.conversation.status === 'failed' || this.conversation.status === 'aborted') {
+    if (this.isConversationTerminal()) {
       throw new InvalidOperationError(`Cannot resume conversation in state: ${this.conversation.status}`);
     }
 
     const previousStatus = this.conversation.status;
+    // Claim the active transition before emitting any event or running the lifecycle action.
+    const transitioned = await this.changeState('awaiting_user_input');
+    if (!transitioned) {
+      throw new InvalidOperationError(`Cannot resume conversation in state: ${this.conversation.status}`);
+    }
+
     const eventData: ConversationResumeEventData = {
       previousStatus,
       stageId: this.stageData.id,
@@ -1167,9 +1173,6 @@ export class ConversationRunner {
       const resumeOutcome = await this.actionsExecutor.executeActions([onConversationResumeAction], resumeContext, this.stageData.id, 'conversation_resume', this.saveAndSendEvent.bind(this));
       await this.applyActionOutcome(resumeContext, resumeOutcome);
     }
-
-    // Resume to awaiting user input state to allow the user to continue
-    await this.changeState('awaiting_user_input');
   }
 
   /**
@@ -1210,6 +1213,9 @@ export class ConversationRunner {
       conversation: this.conversation,
       channel: getEffectiveChannelType(this.session),
       emitEvent: this.saveAndSendEvent.bind(this),
+      // The timeout sweeper claims the abort transition before calling this. The snapshot lets the
+      // action stream events through the still-attached runner without a second status write.
+      postTransitionSnapshot: true,
       // Only state persistence: this abort path is driven from outside the turn loop, so the caller
       // (the timeout sweeper) owns the terminal transition and must remain the one that writes it.
       applyOutcome: async (context, outcome) => { await this.persistActionOutcomeState(context, outcome); },
@@ -1294,8 +1300,7 @@ export class ConversationRunner {
       // to miss the caller's speech, since changeState('awaiting_user_input') resets the VAD
       // to give it a clean slate. ASR is guarded separately in setupInboundConverter's data
       // handler — it only receives audio when state is receiving_user_voice.
-      const terminalStates = ['finished', 'failed', 'aborted', 'initialized'];
-      if (terminalStates.includes(this.conversation.status)) return;
+      if (this.isConversationTerminal() || this.conversation.status === 'initialized') return;
 
       this.recorder?.pushInput(voiceData);
       if (this.inboundConverter) {
@@ -1763,11 +1768,18 @@ export class ConversationRunner {
 
   private async doRunAction(actionName: string, parameters: Record<string, any>): Promise<any> {
     return await this.withMutex(async () => {
-      // After acquiring the mutex, re-check: conversation may have become terminal while waiting in queue
+      // After acquiring the mutex, re-check both memory and DB: a background sweep may have
+      // terminalised the row while this action was queued, without this runner observing the write.
+      const persisted = await db.query.conversations.findFirst({
+        where: and(eq(conversations.projectId, this.conversation.projectId), eq(conversations.id, this.conversation.id)),
+      });
+      if (persisted && isTerminalConversationStatus(persisted.status)) {
+        this.conversation.status = persisted.status;
+      }
       if (this.isConversationTerminal()) {
         logger.warn({ conversationId: this.conversation.id, actionName, status: this.conversation.status }, 'runAction ignored: conversation is in terminal state');
         this.lastActionOutcome = null;
-        return { status: 'ignored', message: 'Conversation is in terminal state' };
+        return { status: 'ignored', ignored: true, message: 'Conversation is in terminal state' };
       }
 
       logger.info({ conversationId: this.conversation.id, actionName, parameterCount: parameters.length }, `Running action ${actionName}`);
@@ -1801,9 +1813,9 @@ export class ConversationRunner {
       const isTerminalWithoutResponse = !outcome.shouldGenerateResponse &&
         (outcome.shouldAbortConversation || outcome.shouldEndConversation);
       if (isTerminalWithoutResponse) {
-        // Defer the terminal event: set pendingPostResponseAction but do NOT execute it here.
-        // RunActionHandler will call executePendingTerminalAction() after sending the run_action
-        // response to guarantee conversation_aborted / conversation_end arrives after the acknowledgement.
+        // Defer the terminal action: set pendingPostResponseAction but do NOT execute it here.
+        // RunActionHandler calls executePendingTerminalAction() before acknowledging so a refused
+        // transition can be reported as success: false.
         if (outcome.shouldAbortConversation) {
           this.pendingPostResponseAction = {
             name: outcome.abortConversationSourceAction,
@@ -1830,14 +1842,14 @@ export class ConversationRunner {
   }
 
   /**
-   * Executes any terminal action (end or abort) that was deferred by the most recent runAction() call.
-   * Must be called by the handler AFTER the run_action response has been sent to the client so that
-   * conversation_aborted / conversation_end events are always delivered after the acknowledgement.
+   * Executes any terminal action (end or abort) deferred by the most recent runAction() call.
+   * Returns the transition outcome, or null when no terminal action was pending.
    */
-  async executePendingTerminalAction(): Promise<void> {
-    if (this.pendingPostResponseAction) {
-      await this.handlePostResponseAction();
+  async executePendingTerminalAction(): Promise<{ transitioned: boolean } | null> {
+    if (!this.pendingPostResponseAction) {
+      return null;
     }
+    return this.handlePostResponseAction();
   }
 
   /**
@@ -1928,9 +1940,8 @@ export class ConversationRunner {
 
     if (outcome.shouldAbortConversation) {
       logger.info({ conversationId }, `Conversation marked for abortion by action execution`);
-      await db.update(conversations)
-        .set({ status: 'aborted', endingStageId: this.stageData.id, updatedAt: new Date() })
-        .where(and(eq(conversations.projectId, this.conversation.projectId), eq(conversations.id, this.conversation.id)));
+      // The status is claimed in handlePostResponseAction, after the response/turn completes.
+      // Writing it here would make the later lifecycle action/event look like a refused transition.
       return false;
     }
 
@@ -2429,10 +2440,19 @@ export class ConversationRunner {
    * @param reason Human-readable description of why the conversation failed
    */
   private async markAsFailed(reason: string): Promise<void> {
-    this.conversation.status = 'failed';
-    this.updateActiveConversationsGauge('failed');
-    this.conversation.statusDetails = reason;
-    await this.conversationService.saveConversationState(this.conversation.projectId, this.conversation.id, 'failed', reason);
+    // Claim the terminal transition before any side effect. A background sweep may have won.
+    let transitioned = false;
+    try {
+      transitioned = await this.conversationService.failConversation(this.conversation.projectId, this.stageData.conversation.id, reason);
+    } catch (error) {
+      logger.error({ conversationId: this.stageData.conversation.id, error: error instanceof Error ? error.message : String(error) }, 'Failed to mark conversation as failed in database');
+    }
+    if (!transitioned) {
+      await this.refreshStatusFromDb();
+      logger.info({ conversationId: this.stageData.conversation.id }, 'Failure ignored: conversation is already terminal');
+      return;
+    }
+
     logger.error({ conversationId: this.stageData.conversation.id, reason }, `Conversation ${this.stageData.conversation.id} marked as failed: ${reason}`);
 
     // Execute __conversation_failed global lifecycle action if defined
@@ -2442,7 +2462,7 @@ export class ConversationRunner {
       try {
         logger.debug({ conversationId: this.conversation.id }, 'Executing __conversation_failed lifecycle action');
         const failedContext = await this.contextBuilder.buildContextForConversationStart(this.conversation, getEffectiveChannelType(this.session));
-        const failedOutcome = await this.actionsExecutor.executeActions([onConversationFailedAction], failedContext, this.stageData.id, 'conversation_failed', this.saveAndSendEvent.bind(this));
+        await this.actionsExecutor.executeActions([onConversationFailedAction], failedContext, this.stageData.id, 'conversation_failed', this.saveAndSendEvent.bind(this));
       } catch (lifecycleError) {
         logger.error({ conversationId: this.conversation.id, error: lifecycleError instanceof Error ? lifecycleError.message : String(lifecycleError) }, 'Failed to execute __conversation_failed lifecycle action');
       }
@@ -2452,22 +2472,8 @@ export class ConversationRunner {
     const eventData = { reason, stageId: this.stageData.id };
     await this.saveAndSendEvent('conversation_failed', eventData);
 
-    // Update conversation status via ConversationService
-    try {
-      await this.conversationService.failConversation(this.conversation.projectId, this.stageData.conversation.id, reason);
-    } catch (error) {
-      logger.error({ conversationId: this.stageData.conversation.id, error: error instanceof Error ? error.message : String(error) }, `Failed to update conversation status in database via ConversationService`);
-    }
-
-    // Flush recorder before closing connection
-    await this.recorder?.flush();
-
-    // Close client connection on terminal state
-    try {
-      await this.session.clientConnection?.close();
-    } catch (error) {
-      logger.warn({ conversationId: this.conversation.id, error: error instanceof Error ? error.message : String(error) }, 'Failed to close client connection on failure');
-    }
+    this.conversation.statusDetails = reason;
+    await this.finalizeTerminalState('failed');
   }
 
   /**
@@ -3152,55 +3158,72 @@ export class ConversationRunner {
   }
 
   /**
-   * Executes any terminal action (end or abort) that was deferred until after the current
-   * turn's response — including TTS audio — has been fully delivered to the client.
-  * If no action is pending, transitions the conversation back to awaiting user input.
-  * This method is idempotent: a second call after the action has already been consumed
-  * is safe and will not overwrite a terminal state.
-  */
-  private async handlePostResponseAction(): Promise<void> {
+   * Executes any terminal action (end or abort) deferred by the current response/turn.
+   * If no action is pending, transitions the conversation back to awaiting user input.
+   * Returns the transition outcome, or null when no terminal action was pending.
+   */
+  private async handlePostResponseAction(): Promise<{ transitioned: boolean } | null> {
     const action = this.pendingPostResponseAction;
     this.pendingPostResponseAction = null;
 
     if (!action) {
       // Guard against overwriting a terminal state (e.g. when onGenerationEnded fires
       // after a synchronous TTS provider already completed inline).
-      if (this.conversation.status !== 'finished' && this.conversation.status !== 'failed') {
+      if (!this.isConversationTerminal()) {
         if (this.ttsUsedInTurn) {
           this.waitingForPlaybackEnd = true;
         }
         await this.changeState('awaiting_user_input');
       }
       this.ttsUsedInTurn = false;
-      return;
+      return null;
     }
 
-    if (action.type === 'end_conversation') {
-      const onConversationEndAction = this.conversationLifecycleActions.get(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_END);
-      if (onConversationEndAction) {
-        logger.debug({ conversationId: this.conversation.id }, 'Executing __conversation_end lifecycle action');
-        const endLifecycleOutcome = await this.actionsExecutor.executeActions([onConversationEndAction], action.context, this.stageData.id, 'conversation_end', this.saveAndSendEvent.bind(this));
-        await this.applyActionOutcome(action.context, endLifecycleOutcome);
-      }
-      const eventData: ConversationEndEventData = { stageId: this.stageData.id, reason: action.endReason };
-      await this.saveAndSendEvent('conversation_end', eventData);
-      await this.changeState('finished');
-    } else {
-      const onConversationAbortAction = this.conversationLifecycleActions.get(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_ABORT);
-      if (onConversationAbortAction) {
-        logger.debug({ conversationId: this.conversation.id }, 'Executing __conversation_abort lifecycle action');
-        const abortLifecycleOutcome = await this.actionsExecutor.executeActions([onConversationAbortAction], action.context, this.stageData.id, 'conversation_abort', this.saveAndSendEvent.bind(this));
-        await this.applyActionOutcome(action.context, abortLifecycleOutcome);
-      }
-      // Abort conversation without generating response
-      const eventData: ConversationAbortedEventData = {
-        stageId: this.stageData.id,
-        reason: action.abortReason || 'Conversation aborted by action',
-        sourceActionName: action.name,
-      };
-      await this.saveAndSendEvent('conversation_aborted', eventData);
-      await this.changeState('finished');
+    const isEnd = action.type === 'end_conversation';
+    const nextStatus = isEnd ? 'finished' : 'aborted';
+    const reason = isEnd ? action.endReason : (action.abortReason || 'Conversation aborted by action');
+    const claim = await this.conversationService.saveConversationState(
+      this.conversation.projectId,
+      this.conversation.id,
+      nextStatus,
+      reason || undefined,
+      undefined,
+      this.stageData.id,
+    );
+    if (!claim.transitioned) {
+      await this.refreshStatusFromDb();
+      logger.info({ conversationId: this.conversation.id, status: nextStatus }, 'Terminal action ignored: conversation already terminal');
+      return { transitioned: false };
     }
+
+    try {
+      if (isEnd) {
+        const onConversationEndAction = this.conversationLifecycleActions.get(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_END);
+        if (onConversationEndAction) {
+          logger.debug({ conversationId: this.conversation.id }, 'Executing __conversation_end lifecycle action');
+          const endLifecycleOutcome = await this.actionsExecutor.executeActions([onConversationEndAction], action.context, this.stageData.id, 'conversation_end', this.saveAndSendEvent.bind(this));
+          await this.applyActionOutcome(action.context, endLifecycleOutcome);
+        }
+        const eventData: ConversationEndEventData = { stageId: this.stageData.id, reason: action.endReason };
+        await this.saveAndSendEvent('conversation_end', eventData);
+      } else {
+        const onConversationAbortAction = this.conversationLifecycleActions.get(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_ABORT);
+        if (onConversationAbortAction) {
+          logger.debug({ conversationId: this.conversation.id }, 'Executing __conversation_abort lifecycle action');
+          const abortLifecycleOutcome = await this.actionsExecutor.executeActions([onConversationAbortAction], action.context, this.stageData.id, 'conversation_abort', this.saveAndSendEvent.bind(this));
+          await this.applyActionOutcome(action.context, abortLifecycleOutcome);
+        }
+        const eventData: ConversationAbortedEventData = {
+          stageId: this.stageData.id,
+          reason: action.abortReason || 'Conversation aborted by action',
+          sourceActionName: action.name,
+        };
+        await this.saveAndSendEvent('conversation_aborted', eventData);
+      }
+    } finally {
+      await this.finalizeTerminalState(nextStatus);
+    }
+    return { transitioned: true };
   }
 
   /**
@@ -3448,15 +3471,22 @@ export class ConversationRunner {
 
     if (maxSilences && maxSilences > 0 && this.silenceCount >= maxSilences) {
       logger.info({ conversationId: this.conversation.id, silenceCount: this.silenceCount }, 'Max silences reached, ending conversation');
+      const reason = 'Conversation ended due to prolonged user silence';
+      const claim = await this.conversationService.saveConversationState(this.conversation.projectId, this.conversation.id, 'finished', reason, undefined, this.stageData.id);
+      if (!claim.transitioned) {
+        await this.refreshStatusFromDb();
+        logger.info({ conversationId: this.conversation.id }, 'Silence end ignored: conversation already terminal');
+        return;
+      }
       try {
         const onConversationEndAction = this.conversationLifecycleActions.get(CONVERSATION_LIFECYCLE_ACTION_IDS.ON_END);
         if (onConversationEndAction) {
           const endContext = await this.contextBuilder.buildContextForConversationStart(this.conversation, getEffectiveChannelType(this.session));
           await this.actionsExecutor.executeActions([onConversationEndAction], endContext, this.stageData.id, 'conversation_end', this.saveAndSendEvent.bind(this));
         }
-        const eventData: ConversationEndEventData = { stageId: this.stageData.id, reason: 'Conversation ended due to prolonged user silence' };
+        const eventData: ConversationEndEventData = { stageId: this.stageData.id, reason };
         await this.saveAndSendEvent('conversation_end', eventData);
-        await this.changeState('finished');
+        await this.finalizeTerminalState('finished');
       } catch (error) {
         logger.error({ conversationId: this.conversation.id, error: error instanceof Error ? error.message : String(error) }, 'Failed to end conversation after max silences');
       }
@@ -3474,8 +3504,7 @@ export class ConversationRunner {
    * state, one -1 on the first terminal state).
    */
   private updateActiveConversationsGauge(state: ConversationState): void {
-    const TERMINAL: ConversationState[] = ['finished', 'aborted', 'failed'];
-    const terminal = TERMINAL.includes(state);
+    const terminal = isTerminalConversationStatus(state);
     if (terminal) {
       if (this.activeConversationsCounted) {
         this.activeConversationsCounted = false;
@@ -3487,30 +3516,20 @@ export class ConversationRunner {
     }
   }
 
-  private async changeState(newState: ConversationState) {
+  /** Atomically claims a status write in the DB. Local side effects are applied only on success. */
+  private async claimStatus(newState: ConversationState): Promise<ConversationTransitionResult> {
+    return this.conversationService.saveConversationState(this.conversation.projectId, this.conversation.id, newState);
+  }
+
+  /** Applies in-memory state, gauge and timer side effects after a successful claim. */
+  private applyLocalState(newState: ConversationState): void {
     this.conversation.status = newState;
     this.updateActiveConversationsGauge(newState);
-    await this.conversationService.saveConversationState(this.conversation.projectId, this.conversation.id, newState);
-
-    const TERMINAL_STATES = ['finished', 'aborted', 'failed'] as const;
-    if (TERMINAL_STATES.includes(newState as (typeof TERMINAL_STATES)[number])) {
-      await this.recorder?.flush();
-      try {
-        await this.session.clientConnection?.close();
-      } catch (error) {
-        logger.warn({ conversationId: this.conversation.id, error: error instanceof Error ? error.message : String(error) }, 'Failed to close client connection on terminal state');
-      }
-    }
-
-    if (newState === 'awaiting_user_input') {
-      this.clearSilenceTimer();
-    } else {
-      this.clearSilenceTimer();
-      // Reset silence count only when user provides real voice input (not silence-triggered placeholder)
-      if (newState === 'receiving_user_voice') {
-        this.silenceCount = 0;
-        this.turnData.inputTurnId = generateId(ID_PREFIXES.INPUT);
-      }
+    this.clearSilenceTimer();
+    // Reset silence count only when user provides real voice input (not silence-triggered placeholder)
+    if (newState === 'receiving_user_voice') {
+      this.silenceCount = 0;
+      this.turnData.inputTurnId = generateId(ID_PREFIXES.INPUT);
     }
 
     if (newState === 'awaiting_user_input' && this.isVadMode && this.vadProcessor) {
@@ -3521,10 +3540,6 @@ export class ConversationRunner {
         this.vadProcessor.reset();
       }
       // Pre-warm the next ASR session immediately so it is ready before VAD fires speech_start.
-      // Audio only flows once state transitions to receiving_user_voice, so silence never reaches
-      // the provider. If the session times out before the user speaks, setOnRecognitionStopped
-      // detects the idle state and clears asrPreWarmPromise; handleVadSpeechStart then falls
-      // back to a fresh start().
       if (this.stageData?.asrProvider) {
         this.asrPreWarmPromise = this.stageData.asrProvider.start().catch(err => {
           this.asrPreWarmPromise = null;
@@ -3532,6 +3547,57 @@ export class ConversationRunner {
         });
       }
     }
+  }
+
+  /** Flushes the recorder and closes the client connection after a terminal transition. */
+  private async finalizeTerminalEffects(): Promise<void> {
+    await this.recorder?.flush();
+    try {
+      await this.session.clientConnection?.close();
+    } catch (error) {
+      logger.warn({ conversationId: this.conversation.id, error: error instanceof Error ? error.message : String(error) }, 'Failed to close client connection on terminal state');
+    }
+  }
+
+  /**
+   * Applies local side effects for a terminal transition that another caller already claimed in the DB.
+   * Handlers call this after their lifecycle action/events so events can still reach the client.
+   */
+  async finalizeTerminalState(status: 'finished' | 'failed' | 'aborted', closeConnection: boolean = true): Promise<void> {
+    this.applyLocalState(status);
+    if (closeConnection) {
+      await this.finalizeTerminalEffects();
+    }
+  }
+
+  /** Refreshes the in-memory status after a refused write so the runner stops processing a terminal row. */
+  private async refreshStatusFromDb(): Promise<void> {
+    const persisted = await db.query.conversations.findFirst({
+      where: and(eq(conversations.projectId, this.conversation.projectId), eq(conversations.id, this.conversation.id)),
+    });
+    if (persisted) {
+      this.conversation.status = persisted.status;
+    }
+  }
+
+  /** Returns false when a background sweep terminalised the conversation before this state change. */
+  private async changeState(newState: ConversationState): Promise<boolean> {
+    const result = await this.claimStatus(newState);
+    if (!result.transitioned) {
+      if ('previousStatus' in result) {
+        this.conversation.status = result.previousStatus;
+      } else {
+        await this.refreshStatusFromDb();
+      }
+      logger.info({ conversationId: this.conversation.id, status: newState, reason: 'reason' in result ? result.reason : undefined }, 'Conversation state change ignored');
+      return false;
+    }
+
+    this.applyLocalState(newState);
+    if (isTerminalConversationStatus(newState)) {
+      await this.finalizeTerminalEffects();
+    }
+    return true;
   }
 
   /**

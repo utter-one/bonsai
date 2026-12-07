@@ -149,6 +149,8 @@ Downloads the binary data for the artifact. Response `Content-Type` matches the 
 | `archived` | `boolean` | Yes | Whether this entity belongs to an archived project |
 | `artifacts` | `ArtifactSummary[]` | Yes | Summary of artifacts associated with this conversation |
 
+`finished`, `aborted` and `failed` are terminal: the conversation cannot be resumed, ended, failed or aborted again. Status transitions are atomic, so concurrent writers cannot both claim the same terminal transition. Only the `status` field is immutable; other conversation fields remain writable.
+
 ## Event Response
 
 | Field | Type | Nullable | Description |

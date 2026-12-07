@@ -50,6 +50,10 @@ stateDiagram-v2
 | `aborted` | Conversation ended abruptly |
 | `failed` | Conversation ended due to an error |
 
+`finished`, `aborted`, and `failed` are terminal states. A terminal conversation's `status` is immutable: it cannot be resumed, ended, failed or aborted again, including by stale runners or concurrent background jobs. Refused transitions are rejected before any lifecycle action, event, recording flush or socket close. Only `status` is immutable — stage variables, metadata and activity timestamps remain writable. Client-triggered commands against a terminal conversation receive `success: false` with an error message.
+
+A conversation supports one connected user at a time. Two simultaneous user connections to the same conversation are an invalid workflow and are not supported.
+
 ## Conversation Events
 
 Every significant occurrence during a conversation is recorded as an event:

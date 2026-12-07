@@ -7,6 +7,10 @@ import { MockLlmProvider } from './mockLlmProvider';
 import { EventCollectorClientConnection } from './eventCollectorClientConnection';
 import { authed, resetDatabase } from '../../utils';
 import { MINIMAL_PROJECT, MINIMAL_AGENT } from '../../fixtures';
+import { ConversationService } from '../../../src/services/ConversationService';
+import { db } from '../../../src/db';
+import { conversations } from '../../../src/db/schema';
+import { eq } from 'drizzle-orm';
 
 describe('ConversationRunner', () => {
   let harness: ConversationTestHarness;
@@ -545,6 +549,7 @@ describe('ConversationRunner', () => {
       await harness.runner!.executePendingTerminalAction();
 
       harness.assertEvent('conversation_aborted');
+      expect((await harness.getConversation())?.status).to.equal('aborted');
     });
   });
 
@@ -586,6 +591,83 @@ describe('ConversationRunner', () => {
 
       expect(response).to.equal('Got your message!');
       expect(harness.events.aiResponses).to.have.length(2);
+    });
+  });
+
+  describe('conversation status updates', () => {
+    it('persists the finish reason in statusDetails', async () => {
+      await harness.setup({
+        name: 'Finish reason',
+        prompt: 'You are a helpful assistant.',
+        llmSettings: { provider: 'openai', model: 'gpt-4', temperature: 0.7 },
+      });
+
+      await container.resolve(ConversationService).finishConversation(harness.projectId, harness.conversationId, 'Handed off to email');
+
+      const conversation = await harness.getConversation();
+      expect(conversation?.status).to.equal('finished');
+      expect(conversation?.statusDetails).to.equal('Handed off to email');
+    });
+
+    const terminalStatuses = ['finished', 'failed', 'aborted'] as const;
+    const targetStatuses = ['initialized', 'awaiting_user_input', 'finished', 'failed', 'aborted'] as const;
+
+    const setupConversation = async () => {
+      await harness.setup({
+        name: 'Status transitions',
+        prompt: 'You are a helpful assistant.',
+        llmSettings: { provider: 'openai', model: 'gpt-4', temperature: 0.7 },
+      });
+    };
+
+    const forceStatus = async (status: string) => {
+      await db.update(conversations).set({ status }).where(eq(conversations.id, harness.conversationId));
+    };
+
+    for (const terminal of terminalStatuses) {
+      it(`refuses every status transition out of ${terminal}`, async () => {
+        await setupConversation();
+        await forceStatus(terminal);
+        const service = container.resolve(ConversationService);
+
+        for (const target of targetStatuses) {
+          const result = await service.transitionConversationStatus(harness.projectId, harness.conversationId, target);
+          expect(result.transitioned).to.equal(false);
+          if (!result.transitioned) {
+            expect('reason' in result ? result.reason : undefined).to.equal('already_terminal');
+            expect('previousStatus' in result ? result.previousStatus : undefined).to.equal(terminal);
+          }
+          expect((await harness.getConversation())?.status).to.equal(terminal);
+        }
+      });
+    }
+
+    it('returns false from finish/fail/abort wrappers on terminal conversations', async () => {
+      await setupConversation();
+      await forceStatus('finished');
+      const service = container.resolve(ConversationService);
+
+      expect(await service.finishConversation(harness.projectId, harness.conversationId, 'again')).to.equal(false);
+      expect(await service.failConversation(harness.projectId, harness.conversationId, 'late failure')).to.equal(false);
+      expect(await service.abortConversation(harness.projectId, harness.conversationId, 'late abort')).to.equal(false);
+      const conversation = await harness.getConversation();
+      expect(conversation?.status).to.equal('finished');
+      expect(conversation?.statusDetails).to.not.equal('late failure');
+    });
+
+    it('refuses generic state saves and ignores runAction from a stale runner', async () => {
+      await setupConversation();
+      harness.mockLlm.queueResponse('Welcome!');
+      await harness.start();
+      await forceStatus('finished');
+      const service = container.resolve(ConversationService);
+
+      const saved = await service.saveConversationState(harness.projectId, harness.conversationId, 'awaiting_user_input');
+      expect(saved.transitioned).to.equal(false);
+
+      const outcome = await harness.runner!.runAction('abortNow', {});
+      expect(outcome?.status).to.equal('ignored');
+      expect((await harness.getConversation())?.status).to.equal('finished');
     });
   });
 });

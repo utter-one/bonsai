@@ -11,10 +11,8 @@ import type { ConversationRunner } from './live/ConversationRunner';
 import { SessionManager } from '../channels/SessionManager';
 import { HeartbeatRegistry } from './monitoring/HeartbeatRegistry';
 import type { ConversationAbortedEventData } from '../types/conversationEvents';
+import { ACTIVE_CONVERSATION_STATUSES } from '../types/conversationStatus';
 import logger from '../utils/logger';
-
-/** Conversation statuses that are considered active and eligible for timeout */
-const ACTIVE_STATUSES = ['initialized', 'awaiting_user_input', 'receiving_user_voice', 'processing_user_input', 'generating_response'] as const;
 
 const TIMEOUT_REASON = 'Conversation timed out due to inactivity';
 
@@ -98,7 +96,7 @@ export class ConversationTimeoutService {
           ))
           .where(
             and(
-              inArray(conversations.status, [...ACTIVE_STATUSES]),
+              inArray(conversations.status, [...ACTIVE_CONVERSATION_STATUSES]),
               isNull(projects.archivedAt),
               sql`${projects.conversationTimeoutSeconds} > 0`,
               sql`COALESCE(${conversations.lastActivityAt}, ${conversations.updatedAt}) < NOW() - (${projects.conversationTimeoutSeconds} * INTERVAL '1 second')`,
@@ -130,11 +128,7 @@ export class ConversationTimeoutService {
       const sessions = this.sessionManager.getSessionsForConversation(id);
       const runner = sessions.find((session) => session.runner)?.runner ?? null;
 
-      // The project's __conversation_abort lifecycle action runs while the conversation is still
-      // active and — for conversations that still have a connection — while the runner can still
-      // deliver the events the action emits.
-      await this.runAbortLifecycleAction(projectId, id, runner);
-
+      // Claim the abort first: a refused transition must not execute tools, lifecycle actions or events.
       const aborted = await this.conversationService.abortConversation(projectId, id, TIMEOUT_REASON);
       if (!aborted) {
         logger.debug({ conversationId: id, projectId }, 'Conversation was already terminal, skipping timeout notification');
@@ -142,6 +136,13 @@ export class ConversationTimeoutService {
         return;
       }
 
+      // The runner is still attached, so the lifecycle action can stream events to the client.
+      await this.runAbortLifecycleAction(projectId, id, runner);
+
+      if (runner) {
+        // Gauge/in-memory bookkeeping only — the sweeper owns connection closing below.
+        await runner.finalizeTerminalState('aborted', false);
+      }
       const eventData: ConversationAbortedEventData = { stageId, reason: TIMEOUT_REASON };
       await this.conversationService.saveConversationEvent(projectId, id, 'conversation_aborted', eventData, stageId);
 
@@ -175,6 +176,8 @@ export class ConversationTimeoutService {
         : await this.runBounded(this.lifecycleActionService.executeAbortAction({
           projectId,
           conversationId,
+          // The abort was already claimed by this sweep; use the narrow post-transition path.
+          postTransitionSnapshot: true,
           emitEvent: async (eventType, eventData) => {
             await this.conversationService.saveConversationEvent(projectId, conversationId, eventType, eventData);
           },
@@ -184,7 +187,7 @@ export class ConversationTimeoutService {
         logger.info({ conversationId, projectId, via: runner ? 'runner' : 'standalone' }, 'Ran __conversation_abort lifecycle action for timed-out conversation');
       }
     } catch (error) {
-      logger.warn({ error, conversationId, projectId }, 'Failed to run __conversation_abort lifecycle action for timed-out conversation, continuing with abort');
+      logger.warn({ error, conversationId, projectId }, 'Failed to run __conversation_abort lifecycle action for timed-out conversation, abort already claimed');
     }
   }
 
