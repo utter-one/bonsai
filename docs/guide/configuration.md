@@ -27,12 +27,13 @@ Bonsai Backend is configured through environment variables. Copy the `.env.examp
 | Variable | Default | Description |
 |---|---|---|
 | `JWT_SECRET` | — | **Required.** Secret key used to sign and verify JWT tokens |
+| `MFA_ISSUER_NAME` | `Bonsai` | Issuer label shown in authenticator apps for operator TOTP entries (see [Authentication → 2FA](/guide/authentication#two-factor-authentication-2fa)) |
 
 ### Secrets Management
 
 | Variable | Default | Description |
 |---|---|---|
-| `MASTER_ENCRYPTION_KEY` | — | **Required.** 32-byte AES master key (64-char hex or 44-char base64) used to encrypt provider API keys and other credentials stored in the database. Generate with: `openssl rand -hex 32`. See [Secrets Management](/guide/secrets). |
+| `MASTER_ENCRYPTION_KEY` | — | **Required.** 32-byte AES master key (64-char hex or 44-char base64) used to encrypt provider API keys and other credentials stored in the database. Also required for operator **two-factor authentication** — TOTP secrets are encrypted with it and `POST /api/auth/mfa/setup` returns `503` while it is unset. Generate with: `openssl rand -hex 32`. See [Secrets Management](/guide/secrets). |
 
 ### Logging
 
@@ -53,6 +54,8 @@ Bonsai Backend is configured through environment variables. Copy the `.env.examp
 |---|---|---|
 | `RATE_LIMIT_AUTH_WINDOW_MS` | `900000` | Time window for auth rate limiting in milliseconds (default: 15 min) |
 | `RATE_LIMIT_AUTH_MAX` | `10` | Max auth attempts per window per IP |
+| `RATE_LIMIT_MFA_WINDOW_MS` | `900000` | Time window for MFA code verification rate limiting (default: 15 min) |
+| `RATE_LIMIT_MFA_MAX` | `5` | Max `POST /api/auth/mfa/verify` attempts per window — applied independently **per IP and per operator** |
 | `RATE_LIMIT_WS_AUTH_WINDOW_MS` | `900000` | Time window for WebSocket auth rate limiting (default: 15 min) |
 | `RATE_LIMIT_WS_AUTH_MAX` | `10` | Max WebSocket auth attempts per window per IP |
 | `RATE_LIMIT_API_WINDOW_MS` | `60000` | Time window for API rate limiting (default: 1 min) |

@@ -255,7 +255,7 @@ This guide is for LLM agents and developers that need to create, modify, or insp
 ## API Basics
 
 - **Base path:** `/api/`
-- **Auth:** `Authorization: Bearer <jwt-token>` (obtain via `POST /api/auth/login`)
+- **Auth:** `Authorization: Bearer <jwt-token>` (obtain via `POST /api/auth/login`; operators with 2FA enabled must complete the challenge via `POST /api/auth/mfa/verify` before tokens are issued — API keys and `/ws` machine tokens are unaffected)
 - **OpenAPI spec:** `GET /openapi.json`
 - **Swagger UI:** `GET /api-docs`
 - **Optimistic locking:** All entities carry a `version` field. Include the current version on `PUT` requests; the server rejects stale writes with 409.

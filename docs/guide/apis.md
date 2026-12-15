@@ -24,6 +24,10 @@ The API enforces two tiers of rate limiting:
 - **Default limit:** 10 requests per 15 minutes per IP address
 - **Configurable via:** `RATE_LIMIT_AUTH_WINDOW_MS` and `RATE_LIMIT_AUTH_MAX`
 
+`POST /api/auth/mfa/verify` (the second step of a 2FA login) has its own dedicated limiter,
+applied **per IP and per operator** independently — default 5 attempts per 15 minutes,
+configurable via `RATE_LIMIT_MFA_WINDOW_MS` and `RATE_LIMIT_MFA_MAX`.
+
 ### General API
 
 All other API endpoints are protected by a **per-operator** rate limiter. For unauthenticated requests the IP address is used as the key.
