@@ -32,8 +32,9 @@ async function run() {
     await hooks.afterAll!();
   });
 
-  // Add all e2e test files
-  const testFiles = findTestFiles('tests/e2e');
+  // Add all e2e test files (optional CLI filter: `tsx tests/runner.ts auth` runs matching files only)
+  const filters = process.argv.slice(2);
+  const testFiles = findTestFiles('tests/e2e').filter((f) => filters.length === 0 || filters.some((arg) => f.includes(arg)));
   for (const file of testFiles) {
     mocha.addFile(file);
   }

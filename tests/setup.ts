@@ -44,6 +44,8 @@ export async function globalSetup(): Promise<void> {
   process.env.RATE_LIMIT_API_MAX = '10000'; // generous limit for tests
   process.env.RATE_LIMIT_AUTH_WINDOW_MS = '60000';
   process.env.RATE_LIMIT_AUTH_MAX = '10000'; // generous limit for tests
+  process.env.RATE_LIMIT_MFA_WINDOW_MS = '60000';
+  process.env.RATE_LIMIT_MFA_MAX = '10000'; // generous default for tests (the 429 test lowers it per-case)
   process.env.RATE_LIMIT_WS_AUTH_WINDOW_MS = '60000';
   process.env.RATE_LIMIT_WS_AUTH_MAX = '10000'; // generous limit for tests (channel webhook rate limiter)
   process.env.MONITORING_HEALTH_INTERVAL_MS = '1000'; // fast health loop so health_checks rows appear within e2e tests

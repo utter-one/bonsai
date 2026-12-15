@@ -3,7 +3,7 @@ import type { Request, Response, NextFunction, Router } from 'express';
 import type { RouteConfig } from '@asteasolutions/zod-to-openapi';
 import { PERMISSIONS } from '../../permissions';
 import { OperatorService } from '../../services/OperatorService';
-import { createOperatorSchema, updateOperatorBodySchema, deleteOperatorBodySchema, operatorResponseSchema, operatorListResponseSchema, operatorRouteParamsSchema, updateProfileSchema, profileResponseSchema } from '../contracts/operator';
+import { createOperatorSchema, updateOperatorBodySchema, deleteOperatorBodySchema, operatorResponseSchema, operatorListResponseSchema, operatorRouteParamsSchema, updateProfileSchema, profileResponseSchema, resetMfaResponseSchema } from '../contracts/operator';
 import type { UpdateOperatorRequest } from '../contracts/operator';
 import { listParamsSchema } from '../contracts/common';
 import { checkPermissions } from '../../utils/permissions';
@@ -161,6 +161,27 @@ export class OperatorController {
         },
       },
       {
+        method: 'post',
+        path: '/api/operators/:id/reset-mfa',
+        tags: ['Operators'],
+        summary: 'Reset two-factor authentication for an operator',
+        description:
+          'Administrative reset: clears TOTP secret, recovery codes, and 2FA state for the target operator and bumps their credential version so outstanding refresh tokens are rejected at next use (session kill). Audited as MFA_RESET_BY_ADMIN. Intended for locked-out operators.',
+        responses: {
+          200: {
+            description: 'Two-factor authentication reset',
+            content: {
+              'application/json': {
+                schema: resetMfaResponseSchema,
+              },
+            },
+          },
+          401: { description: 'Not authenticated' },
+          403: { description: 'Missing OPERATOR_WRITE permission' },
+          404: { description: 'Operator user not found' },
+        },
+      },
+      {
         method: 'get',
         path: '/api/profile',
         tags: ['Profile'],
@@ -183,7 +204,7 @@ export class OperatorController {
         path: '/api/profile',
         tags: ['Profile'],
         summary: 'Update own profile',
-        description: 'Updates the profile of the currently logged-in operator user. Allows changing display name and/or password. When changing password, the old password must be provided for verification.',
+        description: 'Updates the profile of the currently logged-in operator user. Allows changing display name and/or password. When changing password, the old password must be provided for verification, and a valid TOTP/recovery code is additionally required while two-factor authentication is enabled. Changing your password revokes all existing sessions (re-login required).',
         request: {
           body: {
             content: {
@@ -219,6 +240,7 @@ export class OperatorController {
     router.put('/api/operators/:id', asyncHandler(this.updateOperator.bind(this)));
     router.delete('/api/operators/:id', asyncHandler(this.deleteOperator.bind(this)));
     router.get('/api/operators/:id/audit-logs', asyncHandler(this.getOperatorAuditLogs.bind(this)));
+    router.post('/api/operators/:id/reset-mfa', asyncHandler(this.resetMfa.bind(this)));
     router.get('/api/profile', asyncHandler(this.getProfile.bind(this)));
     router.post('/api/profile', asyncHandler(this.updateProfile.bind(this)));
   }
@@ -289,6 +311,17 @@ export class OperatorController {
     const params = operatorRouteParamsSchema.parse(req.params);
     const logs = await this.operatorService.getOperatorAuditLogs(params.id);
     res.status(200).json(logs);
+  }
+
+  /**
+   * POST /api/operators/:id/reset-mfa
+   * Admin reset of an operator's two-factor authentication (kills their sessions via credentialVersion)
+   */
+  private async resetMfa(req: Request, res: Response): Promise<void> {
+    checkPermissions(req, [PERMISSIONS.OPERATOR_WRITE]);
+    const params = operatorRouteParamsSchema.parse(req.params);
+    const result = await this.operatorService.resetMfa(params.id, req.context);
+    res.status(200).json(result);
   }
 
   /**

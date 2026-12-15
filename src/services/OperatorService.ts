@@ -207,6 +207,15 @@ export class OperatorService extends BaseService {
 
       if (updateData.password) {
         updatePayload.password = await this.authService.hashPassword(updateData.password);
+        // Admin password reset implies the operator may have lost access — clear 2FA and
+        // bump credentialVersion so every outstanding refresh token of this operator dies.
+        updatePayload.twoFactorEnabled = false;
+        updatePayload.twoFactorPending = false;
+        updatePayload.totpSecret = null;
+        updatePayload.totpSecretIv = null;
+        updatePayload.totpSecretTag = null;
+        updatePayload.recoveryCodes = null;
+        updatePayload.credentialVersion = existingOperator.credentialVersion + 1;
       }
 
       const updatedOperator = await db.update(operators).set(updatePayload).where(and(eq(operators.id, id), eq(operators.version, expectedVersion))).returning();
@@ -220,6 +229,10 @@ export class OperatorService extends BaseService {
       const { password: _oldPw, ...safeExistingOperator } = existingOperator;
       const { password: _newPw, ...safeOperator } = operator;
       await this.auditService.logUpdate('operator', operator.id, safeExistingOperator, safeOperator, context?.operatorId);
+
+      if (updateData.password && existingOperator.twoFactorEnabled) {
+        await this.auditService.logEvent('operator', operator.id, 'MFA_RESET_BY_ADMIN', { via: 'password-update', credentialVersion: operator.credentialVersion }, context?.operatorId);
+      }
 
       logger.info({ operatorId: operator.id, newVersion: operator.version }, 'Operator updated successfully');
 
@@ -280,6 +293,61 @@ export class OperatorService extends BaseService {
       return await this.auditService.getEntityAuditLogs('operator', operatorId);
     } catch (error) {
       logger.error({ error, operatorId }, 'Failed to fetch operator audit logs');
+      throw error;
+    }
+  }
+
+  /**
+   * Administrative reset of an operator's two-factor authentication (locked-out operator).
+   * Clears the TOTP secret, recovery codes, and 2FA flags, and bumps credentialVersion
+   * so the operator's outstanding refresh tokens are rejected at next use.
+   * @param id - The operator to reset
+   * @param context - Request context (auditing; requires OPERATOR_WRITE)
+   * @returns Reset summary with the new credential version
+   */
+  async resetMfa(id: string, context: RequestContext): Promise<{ operatorId: string; mfaDisabled: boolean; credentialVersion: number }> {
+    this.requirePermission(context, PERMISSIONS.OPERATOR_WRITE);
+    logger.info({ operatorId: id, contextOperatorId: context?.operatorId }, 'Resetting MFA for operator');
+
+    try {
+      const existingOperator = await db.query.operators.findFirst({ where: eq(operators.id, id) });
+
+      if (!existingOperator) {
+        throw new NotFoundError(`Operator with id ${id} not found`);
+      }
+
+      const updated = await db
+        .update(operators)
+        .set({
+          twoFactorEnabled: false,
+          twoFactorPending: false,
+          totpSecret: null,
+          totpSecretIv: null,
+          totpSecretTag: null,
+          recoveryCodes: null,
+          credentialVersion: existingOperator.credentialVersion + 1,
+          updatedAt: new Date(),
+        })
+        .where(eq(operators.id, id))
+        .returning();
+
+      if (updated.length === 0) {
+        throw new NotFoundError(`Operator with id ${id} not found`);
+      }
+
+      await this.auditService.logEvent(
+        'operator',
+        id,
+        'MFA_RESET_BY_ADMIN',
+        { wasEnabled: existingOperator.twoFactorEnabled, credentialVersion: updated[0].credentialVersion },
+        context?.operatorId,
+      );
+
+      logger.info({ operatorId: id, wasEnabled: existingOperator.twoFactorEnabled }, 'MFA reset by admin');
+
+      return { operatorId: id, mfaDisabled: existingOperator.twoFactorEnabled, credentialVersion: updated[0].credentialVersion };
+    } catch (error) {
+      logger.error({ error, operatorId: id }, 'Failed to reset MFA');
       throw error;
     }
   }
@@ -358,6 +426,17 @@ export class OperatorService extends BaseService {
         if (!isValidPassword) {
           throw new ValidationError('Validation failed', [{ code: 'custom', path: ['oldPassword'], message: 'Invalid current password' }]);
         }
+
+        // Second factor while 2FA is enabled (SPEC-operator-2fa-totp): a valid TOTP or
+        // unused recovery code is required to change the password (consumes recovery codes).
+        if (existingOperator.twoFactorEnabled) {
+          if (!input.mfaCode) {
+            throw new ValidationError('Validation failed', [
+              { code: 'custom', path: ['mfaCode'], message: 'A valid TOTP or recovery code (mfaCode) is required when two-factor authentication is enabled' },
+            ]);
+          }
+          await this.authService.verifyMfaCredentialAndConsume(existingOperator, input.mfaCode);
+        }
       }
 
       // Build update data
@@ -372,6 +451,8 @@ export class OperatorService extends BaseService {
 
       if (input.newPassword) {
         updateData.password = await this.authService.hashPassword(input.newPassword);
+        // Own password change is a credential rotation — kill all sessions (re-login required).
+        updateData.credentialVersion = existingOperator.credentialVersion + 1;
       }
 
       const updatedOperator = await db.update(operators).set(updateData).where(eq(operators.id, context.operatorId)).returning();

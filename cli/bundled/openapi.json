@@ -3833,6 +3833,11 @@
             "type": "string",
             "minLength": 1,
             "description": "New password to set (requires oldPassword)"
+          },
+          "mfaCode": {
+            "type": "string",
+            "minLength": 1,
+            "description": "6-digit TOTP code or unused recovery code — required when changing password while two-factor authentication is enabled"
           }
         }
       },
@@ -5998,19 +6003,27 @@
       "LoginResponse": {
         "type": "object",
         "properties": {
+          "requiresMfa": {
+            "type": "boolean",
+            "description": "True when the operator has 2FA enabled and a TOTP/recovery-code verification step is required (POST /api/auth/mfa/verify)"
+          },
+          "mfaToken": {
+            "type": "string",
+            "description": "Short-lived (300 s) JWT required as the sole proof of a passed password step for POST /api/auth/mfa/verify. Only present when requiresMfa is true."
+          },
           "accessToken": {
             "type": "string",
-            "description": "JWT access token"
+            "description": "JWT access token (absent while MFA verification is pending)"
           },
           "refreshToken": {
             "type": "string",
-            "description": "JWT refresh token"
+            "description": "JWT refresh token (absent while MFA verification is pending)"
           },
           "expiresIn": {
             "type": "integer",
             "minimum": 0,
             "exclusiveMinimum": true,
-            "description": "Access token expiry time in seconds"
+            "description": "Access token expiry in seconds — or mfaToken expiry (300 s) in the MFA challenge response"
           },
           "operatorId": {
             "type": "string",
@@ -6036,13 +6049,8 @@
           }
         },
         "required": [
-          "accessToken",
-          "refreshToken",
-          "expiresIn",
-          "operatorId",
-          "displayName",
-          "roles",
-          "permissions"
+          "requiresMfa",
+          "expiresIn"
         ]
       },
       "RefreshTokenResponse": {
@@ -28745,6 +28753,55 @@
         }
       }
     },
+    "/api/operators/:id/reset-mfa": {
+      "post": {
+        "tags": [
+          "Operators"
+        ],
+        "summary": "Reset two-factor authentication for an operator",
+        "description": "Administrative reset: clears TOTP secret, recovery codes, and 2FA state for the target operator and bumps their credential version so outstanding refresh tokens are rejected at next use (session kill). Audited as MFA_RESET_BY_ADMIN. Intended for locked-out operators.",
+        "responses": {
+          "200": {
+            "description": "Two-factor authentication reset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "operatorId": {
+                      "type": "string",
+                      "description": "Operator whose two-factor authentication was reset"
+                    },
+                    "mfaDisabled": {
+                      "type": "boolean",
+                      "description": "True when two-factor authentication was active and has been cleared"
+                    },
+                    "credentialVersion": {
+                      "type": "integer",
+                      "description": "New credential version — outstanding refresh tokens of this operator are now rejected"
+                    }
+                  },
+                  "required": [
+                    "operatorId",
+                    "mfaDisabled",
+                    "credentialVersion"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing OPERATOR_WRITE permission"
+          },
+          "404": {
+            "description": "Operator user not found"
+          }
+        }
+      }
+    },
     "/api/profile": {
       "get": {
         "tags": [
@@ -28822,7 +28879,7 @@
           "Profile"
         ],
         "summary": "Update own profile",
-        "description": "Updates the profile of the currently logged-in operator user. Allows changing display name and/or password. When changing password, the old password must be provided for verification.",
+        "description": "Updates the profile of the currently logged-in operator user. Allows changing display name and/or password. When changing password, the old password must be provided for verification, and a valid TOTP/recovery code is additionally required while two-factor authentication is enabled. Changing your password revokes all existing sessions (re-login required).",
         "requestBody": {
           "content": {
             "application/json": {
@@ -28843,6 +28900,11 @@
                     "type": "string",
                     "minLength": 1,
                     "description": "New password to set (requires oldPassword)"
+                  },
+                  "mfaCode": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "6-digit TOTP code or unused recovery code — required when changing password while two-factor authentication is enabled"
                   }
                 }
               }
@@ -28924,7 +28986,7 @@
           "Authentication"
         ],
         "summary": "Login with credentials",
-        "description": "Authenticate an operator user with email/ID and password. Returns access and refresh tokens.",
+        "description": "Authenticate an operator user with email/ID and password. Returns access and refresh tokens, or — when the operator has 2FA enabled — an MFA challenge (requiresMfa: true with a 300 s mfaToken to exchange at POST /api/auth/mfa/verify).",
         "requestBody": {
           "content": {
             "application/json": {
@@ -28952,25 +29014,33 @@
         },
         "responses": {
           "200": {
-            "description": "Authentication successful",
+            "description": "Authentication successful, or MFA challenge when 2FA is enabled",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "requiresMfa": {
+                      "type": "boolean",
+                      "description": "True when the operator has 2FA enabled and a TOTP/recovery-code verification step is required (POST /api/auth/mfa/verify)"
+                    },
+                    "mfaToken": {
+                      "type": "string",
+                      "description": "Short-lived (300 s) JWT required as the sole proof of a passed password step for POST /api/auth/mfa/verify. Only present when requiresMfa is true."
+                    },
                     "accessToken": {
                       "type": "string",
-                      "description": "JWT access token"
+                      "description": "JWT access token (absent while MFA verification is pending)"
                     },
                     "refreshToken": {
                       "type": "string",
-                      "description": "JWT refresh token"
+                      "description": "JWT refresh token (absent while MFA verification is pending)"
                     },
                     "expiresIn": {
                       "type": "integer",
                       "minimum": 0,
                       "exclusiveMinimum": true,
-                      "description": "Access token expiry time in seconds"
+                      "description": "Access token expiry in seconds — or mfaToken expiry (300 s) in the MFA challenge response"
                     },
                     "operatorId": {
                       "type": "string",
@@ -28996,13 +29066,8 @@
                     }
                   },
                   "required": [
-                    "accessToken",
-                    "refreshToken",
-                    "expiresIn",
-                    "operatorId",
-                    "displayName",
-                    "roles",
-                    "permissions"
+                    "requiresMfa",
+                    "expiresIn"
                   ]
                 }
               }
@@ -29023,7 +29088,7 @@
           "Authentication"
         ],
         "summary": "Refresh access token",
-        "description": "Get a new access token using a valid refresh token",
+        "description": "Get a new access token using a valid refresh token. Rejected when the session was revoked (credential version bumped by a 2FA reset/disable or password change).",
         "requestBody": {
           "content": {
             "application/json": {
@@ -29087,10 +29152,303 @@
             }
           },
           "401": {
-            "description": "Invalid or expired refresh token"
+            "description": "Invalid, expired, or revoked refresh token"
           },
           "429": {
             "description": "Too many requests, please slow down"
+          }
+        }
+      }
+    },
+    "/api/auth/mfa/verify": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Verify MFA code (second login step)",
+        "description": "Exchange the short-lived mfaToken from the login challenge plus a 6-digit TOTP code or an unused recovery code for the full session. Rate limited per IP and per operator (default 5 per 15 minutes).",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "mfaToken": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Short-lived JWT from the login MFA challenge (type: mfa)"
+                  },
+                  "code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "6-digit TOTP code, or a single-use recovery code"
+                  }
+                },
+                "required": [
+                  "mfaToken",
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verification successful — full login response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "requiresMfa": {
+                      "type": "boolean",
+                      "description": "True when the operator has 2FA enabled and a TOTP/recovery-code verification step is required (POST /api/auth/mfa/verify)"
+                    },
+                    "mfaToken": {
+                      "type": "string",
+                      "description": "Short-lived (300 s) JWT required as the sole proof of a passed password step for POST /api/auth/mfa/verify. Only present when requiresMfa is true."
+                    },
+                    "accessToken": {
+                      "type": "string",
+                      "description": "JWT access token (absent while MFA verification is pending)"
+                    },
+                    "refreshToken": {
+                      "type": "string",
+                      "description": "JWT refresh token (absent while MFA verification is pending)"
+                    },
+                    "expiresIn": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "exclusiveMinimum": true,
+                      "description": "Access token expiry in seconds — or mfaToken expiry (300 s) in the MFA challenge response"
+                    },
+                    "operatorId": {
+                      "type": "string",
+                      "description": "Operator user ID"
+                    },
+                    "displayName": {
+                      "type": "string",
+                      "description": "Operator display name"
+                    },
+                    "roles": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Array of role identifiers"
+                    },
+                    "permissions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Effective permissions derived from assigned roles (deduplicated union)"
+                    }
+                  },
+                  "required": [
+                    "requiresMfa",
+                    "expiresIn"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing mfaToken or code"
+          },
+          "401": {
+            "description": "Invalid or expired MFA token, or invalid code (too many failed codes forces a re-login)"
+          },
+          "429": {
+            "description": "Too many MFA verification attempts"
+          }
+        }
+      }
+    },
+    "/api/auth/mfa/setup": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Start two-factor authentication setup",
+        "description": "Generate a TOTP secret for the authenticated operator. Requires the current password for re-authentication. Returns the otpauth URI, the base32 secret, and a QR data URL — the secret is encrypted at rest and the pending setup must be confirmed via /api/auth/mfa/confirm. Fails with 503 when MASTER_ENCRYPTION_KEY is not configured.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Current operator password (re-verified before a TOTP secret is generated)"
+                  }
+                },
+                "required": [
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Setup started — provision the authenticator app and confirm",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "otpauthUrl": {
+                      "type": "string",
+                      "description": "otpauth:// TOTP URI for provisioning the authenticator app"
+                    },
+                    "secret": {
+                      "type": "string",
+                      "description": "Base32 TOTP secret for manual entry (encrypted at rest server-side)"
+                    },
+                    "qrDataUrl": {
+                      "type": "string",
+                      "description": "PNG QR code of the otpauth URI as a data: URL"
+                    }
+                  },
+                  "required": [
+                    "otpauthUrl",
+                    "secret",
+                    "qrDataUrl"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated or invalid password"
+          },
+          "409": {
+            "description": "Two-factor authentication is already enabled"
+          },
+          "503": {
+            "description": "MASTER_ENCRYPTION_KEY is not configured — 2FA unavailable"
+          }
+        }
+      }
+    },
+    "/api/auth/mfa/confirm": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Confirm two-factor authentication setup",
+        "description": "Verify the first TOTP code against the pending secret, enable 2FA, and return ten single-use recovery codes (shown exactly once, stored bcrypt-hashed).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "6-digit TOTP code from the authenticator app"
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Two-factor authentication enabled — store these recovery codes safely",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "recoveryCodes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Ten single-use recovery codes — shown only once, store them safely"
+                    }
+                  },
+                  "required": [
+                    "recoveryCodes"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing code"
+          },
+          "401": {
+            "description": "Not authenticated or invalid TOTP code"
+          },
+          "409": {
+            "description": "No pending MFA setup"
+          }
+        }
+      }
+    },
+    "/api/auth/mfa/disable": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Disable two-factor authentication",
+        "description": "Disable 2FA for the authenticated operator. Requires either the current password or a valid TOTP/recovery code. Outstanding refresh tokens are invalidated (credential version bump).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Current operator password"
+                  },
+                  "code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "6-digit TOTP code or an unused recovery code"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Two-factor authentication disabled"
+          },
+          "400": {
+            "description": "Neither password nor code provided"
+          },
+          "401": {
+            "description": "Not authenticated or invalid credentials"
+          },
+          "409": {
+            "description": "Two-factor authentication is not enabled"
           }
         }
       }

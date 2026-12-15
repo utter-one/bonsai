@@ -25,6 +25,10 @@ The response includes an **access token** and a **refresh token**:
 }
 ```
 
+> If the operator has **two-factor authentication** enabled, the password step only returns
+> an MFA challenge (`requiresMfa: true` with a short-lived `mfaToken`) instead of tokens —
+> see [Two-Factor Authentication (2FA)](#two-factor-authentication-2fa).
+
 ### Using Tokens
 
 Include the access token in the `Authorization` header:
@@ -59,6 +63,35 @@ sequenceDiagram
     O->>A: GET /api/... Authorization: Bearer newToken
     A->>O: 200 OK
 ```
+
+### Two-Factor Authentication (2FA)
+
+Operators can protect interactive sign-in with TOTP (RFC 6238 — Google Authenticator and
+compatible apps) plus ten single-use recovery codes. Enabling 2FA requires
+`MASTER_ENCRYPTION_KEY` (TOTP secrets are stored encrypted with it).
+
+**Login flow with 2FA enabled**
+
+1. `POST /api/auth/login` with correct credentials → `{ requiresMfa: true, mfaToken }` (300 s).
+   Access and refresh tokens are **never** issued at this step.
+2. `POST /api/auth/mfa/verify` with `{ mfaToken, code }` — the current 6-digit TOTP code
+   (±30 s tolerance) or an unused recovery code — → the normal token pair.
+
+Five consecutive wrong codes force a fresh password login. Enabling 2FA from the console
+(→ Profile) re-verifies the current password before generating the secret; an admin can
+reset a locked-out operator's 2FA (`POST /api/operators/:id/reset-mfa`), which also
+revokes that operator's outstanding sessions.
+
+**Session revocation:** password changes and 2FA reset/disable bump a per-operator
+credential version — refresh tokens issued before it are rejected immediately; access
+tokens expire out (≤18 h).
+
+**Not affected:** project-scoped API keys and WebSocket `/ws` authentication use machine
+tokens and deliberately bypass operator 2FA.
+
+All MFA lifecycle events (`MFA_SETUP_STARTED`, `MFA_ENABLED`, `MFA_DISABLED`,
+`MFA_RECOVERY_CODE_USED`, `MFA_RESET_BY_ADMIN`, `MFA_LOGIN_FAILED`) land in the audit log.
+Full endpoint reference: [API Reference → Authentication](/api/authentication).
 
 ## Role-Based Access Control (RBAC)
 
