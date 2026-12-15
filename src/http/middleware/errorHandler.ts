@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
-import { OptimisticLockError, NotFoundError, InvalidOperationError, RemoteConnectionError, AccessDeniedError, UnauthorizedError, ForbiddenError, ArchivedProjectError, TooManyRequestsError, ConflictError, ValidationError, OAuthTokenRefreshError, CircuitOpenError } from '../../errors';
+import { OptimisticLockError, NotFoundError, InvalidOperationError, RemoteConnectionError, AccessDeniedError, UnauthorizedError, ForbiddenError, ArchivedProjectError, TooManyRequestsError, ConflictError, ValidationError, OAuthTokenRefreshError, CircuitOpenError, NotConfiguredError } from '../../errors';
 import logger from '../../utils/logger';
 
 /**
@@ -63,6 +63,12 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
 
   if (err instanceof RemoteConnectionError) {
     res.status(502).json({ error: err.message });
+    return;
+  }
+
+  // Required-but-missing server configuration (e.g. MASTER_ENCRYPTION_KEY for MFA) — 503
+  if (err instanceof NotConfiguredError) {
+    res.status(503).json({ error: err.message });
     return;
   }
 

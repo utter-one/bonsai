@@ -484,6 +484,13 @@
       "when": 1786966859018,
       "tag": "0068_lively_rage",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1797326771019,
+      "tag": "0069_lying_cassandra_nova",
+      "breakpoints": true
     }
   ]
 }

@@ -63,6 +63,7 @@ export const updateProfileSchema = z.object({
   name: z.string().min(1).optional().describe('Updated display name for the operator user'),
   oldPassword: z.string().min(1).optional().describe('Current password (required when changing password)'),
   newPassword: z.string().min(1).optional().describe('New password to set (requires oldPassword)'),
+  mfaCode: z.string().min(1).optional().describe('6-digit TOTP code or unused recovery code — required when changing password while two-factor authentication is enabled'),
 }).superRefine((data, ctx) => {
   if (data.newPassword && !data.oldPassword) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['oldPassword'], message: 'Current password is required when changing password' });
@@ -107,6 +108,15 @@ export const operatorListResponseSchema = z.object({
   total: z.number().int().min(0).describe('Total number of operator users matching the query'),
   offset: z.number().int().min(0).describe('Starting index of the current page'),
   limit: listResponseLimitSchema,
+});
+
+/**
+ * Schema for the admin MFA reset response (POST /api/operators/:id/reset-mfa)
+ */
+export const resetMfaResponseSchema = z.object({
+  operatorId: z.string().describe('Operator whose two-factor authentication was reset'),
+  mfaDisabled: z.boolean().describe('True when two-factor authentication was active and has been cleared'),
+  credentialVersion: z.number().int().describe('New credential version — outstanding refresh tokens of this operator are now rejected'),
 });
 
 /** Request body for creating a new operator user */

@@ -70,6 +70,9 @@ cd bonsai/compose
 cp env.example .env
 # Set JWT_SECRET to a random value of at least 32 characters
 # Change POSTGRES_PASSWORD before using this outside local development
+# To enable operator two-factor authentication (2FA/TOTP), also set MASTER_ENCRYPTION_KEY
+# (openssl rand -hex 32) — TOTP secrets are encrypted with it and the 2FA setup endpoint
+# returns 503 while it is unset
 
 docker compose up -d
 ```

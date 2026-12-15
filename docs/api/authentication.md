@@ -42,13 +42,29 @@ Content-Type: application/json
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `accessToken` | `string` | JWT access token (short-lived) |
-| `refreshToken` | `string` | JWT refresh token (long-lived) |
-| `expiresIn` | `integer` | Access token expiry in seconds |
+| `requiresMfa` | `boolean` | `true` when the operator has 2FA enabled and a second step is required (see below); `false` for a normal session |
+| `accessToken` | `string` | JWT access token (short-lived) — absent during the MFA challenge |
+| `refreshToken` | `string` | JWT refresh token (long-lived) — absent during the MFA challenge |
+| `expiresIn` | `integer` | Access token expiry in seconds (or the 300 s mfaToken expiry during the MFA challenge) |
 | `operatorId` | `string` | Operator user ID |
 | `displayName` | `string` | Operator display name |
 | `roles` | `string[]` | Array of role identifiers |
 | `permissions` | `string[]` | Effective permissions derived from assigned roles (deduplicated union) |
+
+**MFA challenge response** (2FA enabled — password step passed only)
+
+```json
+{
+  "requiresMfa": true,
+  "mfaToken": "eyJ...",
+  "expiresIn": 300
+}
+```
+
+Exchange the `mfaToken` for a full session at `POST /api/auth/mfa/verify` (see
+[Two-Factor Authentication](#two-factor-authentication-2fa)). A failed password attempt
+returns the same `401` regardless of whether the account has 2FA enabled — login errors
+never leak 2FA state.
 
 **Error Responses**
 
@@ -108,8 +124,64 @@ Content-Type: application/json
 | Status | Description |
 |--------|-------------|
 | `400` | Invalid request body |
-| `401` | Invalid or expired refresh token |
+| `401` | Invalid, expired, or revoked refresh token |
 | `429` | Too many requests — rate limit exceeded |
+
+Refresh tokens are invalidated immediately when the operator's credential version is
+bumped: a 2FA reset by an admin, the operator disabling 2FA, or any password change
+(own or admin-initiated) already logs the operator out of that session path.
+
+## Two-Factor Authentication (2FA)
+
+Operators can enable TOTP two-factor authentication (RFC 6238, compatible with Google
+Authenticator and similar apps), plus ten single-use recovery codes. 2FA is opt-in per
+operator and applies to **interactive login only** — project-scoped API keys and
+WebSocket `/ws` authentication use machine tokens and are deliberately unaffected.
+
+Enabling 2FA requires the `MASTER_ENCRYPTION_KEY` (TOTP secrets are stored AES-256-GCM
+encrypted with it). Without it, `POST /api/auth/mfa/setup` returns `503`.
+
+### Endpoints
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| `POST` | `/api/auth/mfa/verify` | `mfaToken` | Second login step: TOTP or recovery code → full session |
+| `POST` | `/api/auth/mfa/setup` | Bearer + current password | Generate the TOTP secret; returns `otpauthUrl`, `secret`, `qrDataUrl` |
+| `POST` | `/api/auth/mfa/confirm` | Bearer + TOTP code | Enable 2FA; returns the 10 recovery codes **once** |
+| `POST` | `/api/auth/mfa/disable` | Bearer + password or code | Turn 2FA off (kills outstanding refresh tokens) |
+| `POST` | `/api/operators/:id/reset-mfa` | Bearer + `OPERATOR_WRITE` | Admin reset for a locked-out operator (audited, kills their sessions) |
+
+### Login flow
+
+1. `POST /api/auth/login` with correct credentials → `requiresMfa: true` + `mfaToken` (300 s TTL).
+2. `POST /api/auth/mfa/verify` with `{ mfaToken, code }` where `code` is the current
+   6-digit TOTP code (±30 s tolerance) or an unused recovery code → the same full
+   `LoginResponse` a 2FA-less login returns. Access and refresh tokens are issued **only**
+   after this step.
+
+After 5 consecutive wrong codes the `mfaToken` is rejected and the client must log in
+with the password again. Recovery codes are single-use and consumed on use.
+
+### Session revocation
+
+Every operator has a `credentialVersion` embedded in their tokens. A bump — 2FA reset or
+disable, own-password change, admin password reset — makes all refresh tokens issued
+before it fail with `401`. Already-issued access tokens remain valid until their
+expiry (≤18 h); per-request revocation middleware is planned as a later auth revision.
+Changing your own password while 2FA is enabled additionally requires a valid
+`mfaCode` (TOTP or recovery code).
+
+### Configuration
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `MFA_ISSUER_NAME` | `Bonsai` | Issuer label shown in authenticator apps |
+| `RATE_LIMIT_MFA_MAX` | `5` | Verify attempts per window, per IP **and** per operator |
+| `RATE_LIMIT_MFA_WINDOW_MS` | `900000` | Verify limiter window (15 minutes) |
+
+All MFA lifecycle events (`MFA_SETUP_STARTED`, `MFA_ENABLED`, `MFA_DISABLED`,
+`MFA_RECOVERY_CODE_USED`, `MFA_RESET_BY_ADMIN`, `MFA_LOGIN_FAILED`) are written to the
+audit log and visible in the audit UI.
 
 ## Rate Limiting
 
@@ -119,6 +191,7 @@ Authentication endpoints are protected by IP-based rate limiting to prevent brut
 |----------|-------|--------|
 | `POST /api/auth/login` | 10 requests per IP | 15 minutes |
 | `POST /api/auth/refresh` | 10 requests per IP | 15 minutes |
+| `POST /api/auth/mfa/verify` | 5 requests per IP **and** per operator | 15 minutes |
 
 When the limit is exceeded, the server responds with `429 Too Many Requests`:
 
@@ -136,7 +209,7 @@ Content-Type: application/json
 
 The `Retry-After` header indicates the number of seconds to wait before retrying.
 
-Limits are configurable via environment variables — see `RATE_LIMIT_AUTH_WINDOW_MS` and `RATE_LIMIT_AUTH_MAX` in the deployment configuration.
+Limits are configurable via environment variables — see `RATE_LIMIT_AUTH_WINDOW_MS`, `RATE_LIMIT_AUTH_MAX`, `RATE_LIMIT_MFA_WINDOW_MS` and `RATE_LIMIT_MFA_MAX` in the deployment configuration.
 
 ## API Keys
 

@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { rateLimit, ipKeyGenerator, MemoryStore } from 'express-rate-limit';
-import type { Request } from 'express';
+import jwt from 'jsonwebtoken';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { TooManyRequestsError } from '../../errors';
 import { parseEnvInt } from '../../utils/env';
 import { getMetricsRegistry } from '../../services/monitoring/ProviderCallRecorder';
 import logger from '../../utils/logger';
 
-export type RateLimitScope = 'auth' | 'api';
+export type RateLimitScope = 'auth' | 'api' | 'mfa';
 export type RateLimitKeyType = 'operator' | 'ip';
 
 /**
@@ -24,6 +25,7 @@ export function hashLimitKey(key: string): string {
 // so these cannot keep the process alive.
 const authStore = new MemoryStore();
 const apiStore = new MemoryStore();
+const mfaStore = new MemoryStore();
 
 /** Auth limiter limit — read per request so tests can change the env without a restart. */
 export function authLimit(): number {
@@ -33,6 +35,11 @@ export function authLimit(): number {
 /** API limiter limit — read per request so tests can change the env without a restart. */
 export function apiLimit(): number {
   return parseEnvInt('RATE_LIMIT_API_MAX', 300);
+}
+
+/** MFA-verify limiter limit — read per request so tests can change the env without a restart. */
+export function mfaLimit(): number {
+  return parseEnvInt('RATE_LIMIT_MFA_MAX', 5);
 }
 
 /** Auth limiter key: client IP (login/refresh are pre-auth — no operator yet). */
@@ -105,6 +112,7 @@ export function getRateLimitRejectionStats(): { total: number; topKeys: RateLimi
 export async function resetRateLimitersForTests(): Promise<void> {
   await authStore.resetAll();
   await apiStore.resetAll();
+  await mfaStore.resetAll();
   rejectionKeys.clear();
 }
 
@@ -139,6 +147,65 @@ export function createAuthRateLimiter() {
       next(new TooManyRequestsError('Too many login attempts, please try again later', 'auth'));
     },
   });
+}
+
+/**
+ * Per-operator key for the MFA-verify limiter: the (unverified) operatorId decoded from
+ * the mfaToken in the request body. The endpoint is pre-auth, so the token is only
+ * decoded — never verified — here; a forged key at worst gets its own bucket, and the
+ * companion per-IP limiter still applies. Falls back to undefined (limiter skips).
+ */
+export function mfaOperatorKey(req: Request): string | undefined {
+  const raw = (req.body as { mfaToken?: unknown } | undefined)?.mfaToken;
+  if (typeof raw !== 'string' || !raw) {
+    return undefined;
+  }
+  try {
+    const decoded = jwt.decode(raw) as { operatorId?: unknown } | null;
+    return typeof decoded?.operatorId === 'string' && decoded.operatorId ? `mfa-op|${decoded.operatorId}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Creates the two dedicated limiters for POST /api/auth/mfa/verify (SPEC-operator-2fa-totp):
+ * one keyed by client IP, one keyed by the operator decoded from the mfaToken — both
+ * 5 per 15 minutes by default (independent buckets), configurable via:
+ * - RATE_LIMIT_MFA_WINDOW_MS: time window in milliseconds (default: 900000 = 15 minutes)
+ * - RATE_LIMIT_MFA_MAX: max requests per window per key (default: 5, read per request)
+ */
+export function createMfaVerifyRateLimiters(): RequestHandler[] {
+  const windowMs = parseEnvInt('RATE_LIMIT_MFA_WINDOW_MS', 900_000);
+
+  const perIp = rateLimit({
+    store: mfaStore,
+    windowMs,
+    max: mfaLimit,
+    keyGenerator: (req: Request) => `mfa-ip|${authKey(req)}`,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    handler: (req: Request, _res: Response, next: NextFunction) => {
+      onRejection('mfa', 'ip', `mfa-ip|${authKey(req)}`, req.path);
+      next(new TooManyRequestsError('Too many MFA verification attempts, please try again later', 'mfa'));
+    },
+  });
+
+  const perOperator = rateLimit({
+    store: mfaStore,
+    windowMs,
+    max: mfaLimit,
+    skip: (req: Request) => mfaOperatorKey(req) === undefined,
+    keyGenerator: (req: Request) => mfaOperatorKey(req) ?? `mfa-ip|${authKey(req)}`,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    handler: (req: Request, _res: Response, next: NextFunction) => {
+      onRejection('mfa', 'operator', mfaOperatorKey(req)!, req.path);
+      next(new TooManyRequestsError('Too many MFA verification attempts, please try again later', 'mfa'));
+    },
+  });
+
+  return [perIp, perOperator];
 }
 
 /**

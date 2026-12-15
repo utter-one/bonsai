@@ -81,6 +81,21 @@ export const operators = pgTable('operators', {
   password: text('password').notNull(),
   metadata: jsonb('metadata').$type<Record<string, any>>(),
   version: integer('version').notNull().default(1),
+  twoFactorEnabled: boolean('two_factor_enabled').notNull().default(false),
+  /** AES-256-GCM encrypted TOTP secret (EncryptedSecret via src/utils/crypto.ts, key = MASTER_ENCRYPTION_KEY) */
+  totpSecret: text('totp_secret'),
+  totpSecretIv: text('totp_secret_iv'),
+  totpSecretTag: text('totp_secret_tag'),
+  /** bcrypt hashes of one-time recovery codes; usedAt marks consumption */
+  recoveryCodes: jsonb('recovery_codes').$type<{ hash: string; usedAt: string | null }[]>(),
+  /** setup generated but not yet confirmed with a TOTP code */
+  twoFactorPending: boolean('two_factor_pending').notNull().default(false),
+  /**
+   * Session-kill counter enforced in AuthService.refresh() (bumped on 2FA reset/disable,
+   * own-password change, admin password reset). NOT the same as `version` (optimistic
+   * locking) — never bump this on ordinary operator updates.
+   */
+  credentialVersion: integer('credential_version').notNull().default(0),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 });

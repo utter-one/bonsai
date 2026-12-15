@@ -7,7 +7,15 @@ import { logger } from '../../utils/logger';
 export type JWTPayload = {
   operatorId: string;
   roles: string[];
-  type: 'access' | 'refresh';
+  /** 'mfa' = short-lived password-step-passed challenge token (never accepted by authMiddleware or refresh) */
+  type: 'access' | 'refresh' | 'mfa';
+  /**
+   * Session-kill counter mirrored from operators.credential_version at issuance.
+   * Enforced in AuthService.refresh() only — per-request rejection in authMiddleware
+   * is deferred to a later auth revision (SPEC-operator-2fa-totp rev A).
+   * Absent on tokens issued before the 2FA migration; treat as 0.
+   */
+  credentialVersion?: number;
 };
 
 /**
