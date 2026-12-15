@@ -25,7 +25,10 @@ export function hashLimitKey(key: string): string {
 // so these cannot keep the process alive.
 const authStore = new MemoryStore();
 const apiStore = new MemoryStore();
-const mfaStore = new MemoryStore();
+// express-rate-limit forbids sharing one store across limiter instances (ERR_ERL_STORE_REUSE),
+// so the IP-keyed and operator-keyed MFA limiters get their own.
+const mfaIpStore = new MemoryStore();
+const mfaOperatorStore = new MemoryStore();
 
 /** Auth limiter limit — read per request so tests can change the env without a restart. */
 export function authLimit(): number {
@@ -112,7 +115,8 @@ export function getRateLimitRejectionStats(): { total: number; topKeys: RateLimi
 export async function resetRateLimitersForTests(): Promise<void> {
   await authStore.resetAll();
   await apiStore.resetAll();
-  await mfaStore.resetAll();
+  await mfaIpStore.resetAll();
+  await mfaOperatorStore.resetAll();
   rejectionKeys.clear();
 }
 
@@ -179,7 +183,7 @@ export function createMfaVerifyRateLimiters(): RequestHandler[] {
   const windowMs = parseEnvInt('RATE_LIMIT_MFA_WINDOW_MS', 900_000);
 
   const perIp = rateLimit({
-    store: mfaStore,
+    store: mfaIpStore,
     windowMs,
     max: mfaLimit,
     keyGenerator: (req: Request) => `mfa-ip|${authKey(req)}`,
@@ -192,7 +196,7 @@ export function createMfaVerifyRateLimiters(): RequestHandler[] {
   });
 
   const perOperator = rateLimit({
-    store: mfaStore,
+    store: mfaOperatorStore,
     windowMs,
     max: mfaLimit,
     skip: (req: Request) => mfaOperatorKey(req) === undefined,
