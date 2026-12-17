@@ -3,7 +3,7 @@ import type { Request, Response, NextFunction, Router } from 'express';
 import type { RouteConfig } from '@asteasolutions/zod-to-openapi';
 import { PERMISSIONS } from '../../permissions';
 import { AuditService } from '../../services/AuditService';
-import { auditLogResponseSchema, auditLogListResponseSchema } from '../contracts/audit';
+import { auditLogResponseSchema, auditLogListResponseSchema, auditErasureRequestSchema, auditErasureResponseSchema } from '../contracts/audit';
 import { listParamsSchema } from '../contracts/common';
 import { checkPermissions } from '../../utils/permissions';
 import { asyncHandler } from '../../utils/asyncHandler';
@@ -42,6 +42,36 @@ export class AuditController {
           403: { description: 'Insufficient permissions' },
         },
       },
+      {
+        method: 'delete',
+        path: '/api/audit-logs',
+        tags: ['Audit Logs'],
+        summary: 'Erase audit logs matching predicates',
+        description: 'Erases audit log rows matching ALL predicates (AND-combined), for GDPR-style erasure of user data from the audit trail. At least one predicate must target a typed column. Use dryRun to preview the match count, and expectedCount (from a dry run) to abort on drift. Each successful erasure writes a tombstone row (action AUDIT_ERASURE) with hashed predicate values. Requires the audit:erasure permission (super_admin only). Note: audit_logs.userId records the OPERATOR who acted — matching it deletes attribution evidence, not end-user data.',
+        request: {
+          body: {
+            content: {
+              'application/json': {
+                schema: auditErasureRequestSchema,
+              },
+            },
+          },
+        },
+        responses: {
+          200: {
+            description: 'Erasure completed (or previewed when dryRun is true)',
+            content: {
+              'application/json': {
+                schema: auditErasureResponseSchema,
+              },
+            },
+          },
+          400: { description: 'Invalid request body or predicate' },
+          401: { description: 'Authentication required' },
+          403: { description: 'Insufficient permissions' },
+          409: { description: 'Match count exceeds the batch cap or drifted from expectedCount — nothing deleted' },
+        },
+      },
     ];
   }
 
@@ -50,6 +80,7 @@ export class AuditController {
    */
   registerRoutes(router: Router): void {
     router.get('/api/audit-logs', asyncHandler(this.listAuditLogs.bind(this)));
+    router.delete('/api/audit-logs', asyncHandler(this.eraseAuditLogs.bind(this)));
   }
 
   /**
@@ -61,5 +92,16 @@ export class AuditController {
     const query = listParamsSchema.parse(req.query);
     const auditLogs = await this.auditService.listAuditLogs(query);
     res.status(200).json(auditLogs);
+  }
+
+  /**
+   * DELETE /api/audit-logs
+   * Erase audit log rows matching all predicates (AND), with dry-run preview support
+   */
+  private async eraseAuditLogs(req: Request, res: Response): Promise<void> {
+    checkPermissions(req, [PERMISSIONS.AUDIT_ERASURE]);
+    const body = auditErasureRequestSchema.parse(req.body);
+    const result = await this.auditService.erasureAuditLogs(body, req.context);
+    res.status(200).json(result);
   }
 }
