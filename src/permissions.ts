@@ -132,6 +132,7 @@ export const PERMISSIONS = {
   SYSTEM_CONFIG: 'system:config',
   SYSTEM_MONITORING: 'system:monitoring',
   AUDIT_READ: 'audit:read',
+  AUDIT_ERASURE: 'audit:erasure',
   ANALYTICS_READ: 'analytics:read',
 } as const;
 

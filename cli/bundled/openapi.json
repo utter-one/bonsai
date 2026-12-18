@@ -3697,6 +3697,10 @@
             },
             "description": "Array of role identifiers assigned to the operator"
           },
+          "twoFactorEnabled": {
+            "type": "boolean",
+            "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
+          },
           "metadata": {
             "type": "object",
             "nullable": true,
@@ -3753,6 +3757,10 @@
                     "type": "string"
                   },
                   "description": "Array of role identifiers assigned to the operator"
+                },
+                "twoFactorEnabled": {
+                  "type": "boolean",
+                  "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
                 },
                 "metadata": {
                   "type": "object",
@@ -3858,6 +3866,10 @@
               "type": "string"
             },
             "description": "Array of role identifiers assigned to the operator"
+          },
+          "twoFactorEnabled": {
+            "type": "boolean",
+            "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
           },
           "metadata": {
             "type": "object",
@@ -6086,6 +6098,125 @@
           "expiresIn",
           "roles",
           "permissions"
+        ]
+      },
+      "MfaVerifyRequest": {
+        "type": "object",
+        "properties": {
+          "mfaToken": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Short-lived JWT from the login MFA challenge (type: mfa)"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "description": "6-digit TOTP code, or a single-use recovery code"
+          }
+        },
+        "required": [
+          "mfaToken",
+          "code"
+        ]
+      },
+      "MfaSetupRequest": {
+        "type": "object",
+        "properties": {
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Current operator password (re-verified before a TOTP secret is generated)"
+          }
+        },
+        "required": [
+          "password"
+        ]
+      },
+      "MfaSetupResponse": {
+        "type": "object",
+        "properties": {
+          "otpauthUrl": {
+            "type": "string",
+            "description": "otpauth:// TOTP URI for provisioning the authenticator app"
+          },
+          "secret": {
+            "type": "string",
+            "description": "Base32 TOTP secret for manual entry (encrypted at rest server-side)"
+          },
+          "qrDataUrl": {
+            "type": "string",
+            "description": "PNG QR code of the otpauth URI as a data: URL"
+          }
+        },
+        "required": [
+          "otpauthUrl",
+          "secret",
+          "qrDataUrl"
+        ]
+      },
+      "MfaConfirmRequest": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "description": "6-digit TOTP code from the authenticator app"
+          }
+        },
+        "required": [
+          "code"
+        ]
+      },
+      "MfaConfirmResponse": {
+        "type": "object",
+        "properties": {
+          "recoveryCodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ten single-use recovery codes — shown only once, store them safely"
+          }
+        },
+        "required": [
+          "recoveryCodes"
+        ]
+      },
+      "MfaDisableRequest": {
+        "type": "object",
+        "properties": {
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Current operator password"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "description": "6-digit TOTP code or an unused recovery code"
+          }
+        }
+      },
+      "ResetMfaResponse": {
+        "type": "object",
+        "properties": {
+          "operatorId": {
+            "type": "string",
+            "description": "Operator whose two-factor authentication was reset"
+          },
+          "mfaDisabled": {
+            "type": "boolean",
+            "description": "True when two-factor authentication was active and has been cleared"
+          },
+          "credentialVersion": {
+            "type": "integer",
+            "description": "New credential version — outstanding refresh tokens of this operator are now rejected"
+          }
+        },
+        "required": [
+          "operatorId",
+          "mfaDisabled",
+          "credentialVersion"
         ]
       },
       "InitialOperatorSetupRequest": {
@@ -25844,6 +25975,237 @@
         ],
         "description": "Current status page payload"
       },
+      "AuditErasureResponse": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of audit log rows deleted (or counted, when dryRun is true)"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Whether this was a dry run (count only, nothing deleted)"
+          }
+        },
+        "required": [
+          "deleted",
+          "dryRun"
+        ]
+      },
+      "AuditErasureRequest": {
+        "type": "object",
+        "properties": {
+          "predicates": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "enum": [
+                        "entityType"
+                      ],
+                      "description": "Match the entity_type column exactly"
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Exact entity type value (e.g. \"user\", \"conversation\")"
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "enum": [
+                        "entityId"
+                      ],
+                      "description": "Match the entity_id column exactly"
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Exact entity ID of the erased subject"
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "enum": [
+                        "userId"
+                      ],
+                      "description": "Match the user_id column (the OPERATOR who performed the action) exactly"
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Exact operator user ID"
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "enum": [
+                        "projectId"
+                      ],
+                      "description": "Match the project_id column exactly"
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Exact project ID scoping the erasure"
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "enum": [
+                        "action"
+                      ],
+                      "description": "Match the action column exactly"
+                    },
+                    "value": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Exact action value (CREATE/UPDATE/DELETE/...)"
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "enum": [
+                        "createdAt"
+                      ],
+                      "description": "Bound the created_at column"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "eq",
+                        "gt",
+                        "gte",
+                        "lt",
+                        "lte"
+                      ],
+                      "description": "Comparison operator against the timestamp"
+                    },
+                    "value": {
+                      "type": "string",
+                      "description": "ISO 8601 timestamp"
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "op",
+                    "value"
+                  ]
+                },
+                {
+                  "$ref": "#/components/schemas/ErasureJsonbPredicate"
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 10,
+            "description": "Non-empty AND-combined list of erasure predicates. At least one must target a typed column (entityType/entityId/userId/projectId/action/createdAt); JSONB-only predicates are rejected"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, counts matching rows without deleting or writing a tombstone"
+          },
+          "expectedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional optimistic guard: if the live match count differs (non-dry-run), the erasure aborts with 409 and deletes nothing"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 500,
+            "description": "Human-readable justification recorded in the audit tombstone. Must not contain user identifiers or other PII — it is stored as plaintext"
+          }
+        },
+        "required": [
+          "predicates"
+        ],
+        "additionalProperties": false,
+        "description": "Body for DELETE /api/audit-logs — erases audit rows matching all predicates (AND)"
+      },
+      "ErasureJsonbPredicate": {
+        "type": "object",
+        "properties": {
+          "field": {
+            "type": "string",
+            "enum": [
+              "oldEntity",
+              "newEntity"
+            ],
+            "description": "Which JSONB snapshot column to inspect"
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+){0,2}$",
+            "description": "Dotted property path into the JSONB snapshot (max 3 identifier segments, e.g. \"profile.email\")"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "eq",
+              "like"
+            ],
+            "description": "Comparison on the extracted text value: eq (exact), like (SQL LIKE — client must include % wildcards)"
+          },
+          "value": {
+            "type": "string",
+            "description": "String value to compare against (JSONB values are compared as extracted text)"
+          }
+        },
+        "required": [
+          "field",
+          "path",
+          "op",
+          "value"
+        ],
+        "description": "Predicate matching a nested property inside oldEntity/newEntity"
+      },
       "LatencyStatsResponse": {
         "type": "object",
         "properties": {
@@ -28160,6 +28522,10 @@
                       },
                       "description": "Array of role identifiers assigned to the operator"
                     },
+                    "twoFactorEnabled": {
+                      "type": "boolean",
+                      "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
+                    },
                     "metadata": {
                       "type": "object",
                       "nullable": true,
@@ -28370,6 +28736,10 @@
                             },
                             "description": "Array of role identifiers assigned to the operator"
                           },
+                          "twoFactorEnabled": {
+                            "type": "boolean",
+                            "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
+                          },
                           "metadata": {
                             "type": "object",
                             "nullable": true,
@@ -28483,6 +28853,10 @@
                         "type": "string"
                       },
                       "description": "Array of role identifiers assigned to the operator"
+                    },
+                    "twoFactorEnabled": {
+                      "type": "boolean",
+                      "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
                     },
                     "metadata": {
                       "type": "object",
@@ -28619,6 +28993,10 @@
                         "type": "string"
                       },
                       "description": "Array of role identifiers assigned to the operator"
+                    },
+                    "twoFactorEnabled": {
+                      "type": "boolean",
+                      "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
                     },
                     "metadata": {
                       "type": "object",
@@ -28832,6 +29210,10 @@
                       },
                       "description": "Array of role identifiers assigned to the operator"
                     },
+                    "twoFactorEnabled": {
+                      "type": "boolean",
+                      "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
+                    },
                     "metadata": {
                       "type": "object",
                       "nullable": true,
@@ -28933,6 +29315,10 @@
                         "type": "string"
                       },
                       "description": "Array of role identifiers assigned to the operator"
+                    },
+                    "twoFactorEnabled": {
+                      "type": "boolean",
+                      "description": "Whether two-factor authentication (TOTP) is enabled for this operator"
                     },
                     "metadata": {
                       "type": "object",
@@ -32768,6 +33154,46 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Audit Logs"
+        ],
+        "summary": "Erase audit logs matching predicates",
+        "description": "Erases audit log rows matching ALL predicates (AND-combined), for GDPR-style erasure of user data from the audit trail. At least one predicate must target a typed column. Use dryRun to preview the match count, and expectedCount (from a dry run) to abort on drift. Each successful erasure writes a tombstone row (action AUDIT_ERASURE) with hashed predicate values. Requires the audit:erasure permission (super_admin only). Note: audit_logs.userId records the OPERATOR who acted — matching it deletes attribution evidence, not end-user data.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditErasureRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Erasure completed (or previewed when dryRun is true)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditErasureResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body or predicate"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "Match count exceeds the batch cap or drifted from expectedCount — nothing deleted"
           }
         }
       }

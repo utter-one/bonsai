@@ -7,7 +7,7 @@ import type { Logger } from 'pino';
  * @param value - The value to potentially convert
  * @returns Date object if value is an ISO string, otherwise the original value
  */
-function convertToDateIfIsoString(value: any): any {
+export function convertToDateIfIsoString(value: any): any {
   if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z?$/.test(value)) {
     return new Date(value);
   }
